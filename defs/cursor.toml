@@ -10,6 +10,10 @@ processes = ["Cursor.exe"]
 launch = ['%LOCALAPPDATA%\Programs\cursor\Cursor.exe']
 notes = "Each account keeps its own chat history. Profiles only work on this PC and Windows user."
 
+[identity]
+desktop = "cursor_email"
+file = '%APPDATA%\Cursor\User\globalStorage\state.vscdb'
+
 [[state]]
 kind = "dir"
 path = '%APPDATA%\Cursor\User\globalStorage'
@@ -40,6 +44,10 @@ detect = ["cursor", "/usr/share/cursor/cursor"]
 processes = ["cursor"]
 launch = ["cursor"]
 notes = "Each account keeps its own chat history. Profiles only work for this Linux user, whose keyring holds Cursor's encryption key."
+
+[os.linux.identity]
+desktop = "cursor_email"
+file = '~/.config/Cursor/User/globalStorage/state.vscdb'
 
 [[os.linux.state]]
 kind = "dir"

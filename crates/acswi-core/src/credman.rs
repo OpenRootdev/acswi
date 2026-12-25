@@ -49,6 +49,10 @@ pub struct CredentialInfo {
 
 /// Names and timestamps only, for change detection (`acswi learn`).
 pub fn list_info(filter: Option<&str>) -> Result<Vec<CredentialInfo>> {
+    #[cfg(windows)]
+    return imp::info(filter);
+
+    #[cfg(not(windows))]
     Ok(read(filter)?
         .iter()
         .map(|c| CredentialInfo { target: c.target.clone(), user: c.user.clone(), last_written: c.last_written })
@@ -66,7 +70,7 @@ mod imp {
     };
     use zeroize::Zeroize;
 
-    use super::{Attribute, Credential};
+    use super::{Attribute, Credential, CredentialInfo};
     use crate::error::{Code, Error, Result};
 
     fn wide(s: &str) -> Vec<u16> {
@@ -91,6 +95,46 @@ mod imp {
     /// Lists generic credentials whose target matches `filter` (`*` allowed at the end, as
     /// Credential Manager supports). `None` lists everything.
     pub fn read(filter: Option<&str>) -> Result<Vec<Credential>> {
+        enumerate(filter, |c| unsafe {
+            let mut blob = Vec::new();
+            if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
+                blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
+            }
+            let mut attributes = Vec::new();
+            for a in 0..c.AttributeCount as usize {
+                let attr = &*c.Attributes.add(a);
+                let value = if attr.Value.is_null() {
+                    Vec::new()
+                } else {
+                    std::slice::from_raw_parts(attr.Value, attr.ValueSize as usize).to_vec()
+                };
+                attributes.push(Attribute { keyword: from_wide(attr.Keyword), flags: attr.Flags, value });
+            }
+            Credential {
+                target: from_wide(c.TargetName),
+                user: from_wide(c.UserName),
+                comment: from_wide(c.Comment),
+                alias: from_wide(c.TargetAlias),
+                persist: c.Persist,
+                flags: c.Flags,
+                blob,
+                attributes,
+                last_written: filetime(c.LastWritten),
+            }
+        })
+    }
+
+    pub fn info(filter: Option<&str>) -> Result<Vec<CredentialInfo>> {
+        enumerate(filter, |c| unsafe {
+            CredentialInfo {
+                target: from_wide(c.TargetName),
+                user: from_wide(c.UserName),
+                last_written: filetime(c.LastWritten),
+            }
+        })
+    }
+
+    fn enumerate<T>(filter: Option<&str>, map: impl Fn(&CREDENTIALW) -> T) -> Result<Vec<T>> {
         let filter_w = filter.map(wide);
         let mut count = 0u32;
         let mut list: *mut *mut CREDENTIALW = ptr::null_mut();
@@ -116,31 +160,7 @@ mod imp {
                 if c.Type != CRED_TYPE_GENERIC {
                     continue;
                 }
-                let mut blob = Vec::new();
-                if !c.CredentialBlob.is_null() && c.CredentialBlobSize > 0 {
-                    blob = std::slice::from_raw_parts(c.CredentialBlob, c.CredentialBlobSize as usize).to_vec();
-                }
-                let mut attributes = Vec::new();
-                for a in 0..c.AttributeCount as usize {
-                    let attr = &*c.Attributes.add(a);
-                    let value = if attr.Value.is_null() {
-                        Vec::new()
-                    } else {
-                        std::slice::from_raw_parts(attr.Value, attr.ValueSize as usize).to_vec()
-                    };
-                    attributes.push(Attribute { keyword: from_wide(attr.Keyword), flags: attr.Flags, value });
-                }
-                out.push(Credential {
-                    target: from_wide(c.TargetName),
-                    user: from_wide(c.UserName),
-                    comment: from_wide(c.Comment),
-                    alias: from_wide(c.TargetAlias),
-                    persist: c.Persist,
-                    flags: c.Flags,
-                    blob,
-                    attributes,
-                    last_written: filetime(c.LastWritten),
-                });
+                out.push(map(c));
             }
             CredFree(list as *const _);
         }

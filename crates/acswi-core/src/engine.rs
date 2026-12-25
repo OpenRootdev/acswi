@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::def::{AppDef, Defs, DirMode, IdentitySpec, StateItem, Strategy};
+use crate::def::{AppDef, DesktopIdentity, Defs, DirMode, IdentitySpec, StateItem, Strategy};
 use crate::error::{bail, Code, Error, Result};
 use crate::expiry::{self, Expiry};
 use crate::items::{self, MoveStore};
@@ -16,6 +16,20 @@ use crate::paths::{expand, valid_name, Paths};
 use crate::process::{self, Proc};
 use crate::state::{write_atomic, PendingAdd, Profile, State};
 use crate::vault::{Saved, Snapshot, Vault};
+
+fn github_owner(snap: &Snapshot) -> Option<String> {
+    let Saved::Credentials(creds) = snap.get("credentials GitHub - https://*")? else { return None };
+    crate::desktop_identity::github(creds.iter().map(|c| c.target.as_str()))
+}
+
+// Credential Manager can change between the metadata lookup and capture.
+fn check_captured(def: &AppDef, snap: &Snapshot, expected: Option<&str>) -> Result<()> {
+    if def.identity.as_ref().and_then(|i| i.desktop) == Some(DesktopIdentity::GithubDesktop)
+        && !matches!((github_owner(snap), expected), (Some(a), Some(b)) if a.eq_ignore_ascii_case(b)) {
+        bail!(IdentityMismatch, "GitHub Desktop account changed during capture. Nothing was saved.");
+    }
+    Ok(())
+}
 
 const CLOSE_GRACE: Duration = Duration::from_secs(6);
 
@@ -589,11 +603,30 @@ impl Acswi {
         Ok(false)
     }
 
-    /// Who the saved sign-in of `profile` belongs to, read from the vault copy of the
-    /// identity file. `None`: no such copy, so only what was recorded is known.
-    /// `Some(None)`: a saved sign-in that names nobody (an API key).
+    /// Read the owner from a vaulted file, credential target or parked directory.
+    /// None means there is no separate copy. Some(None) means its owner is unknown.
     fn saved_login(&self, def: &AppDef, spec: &IdentitySpec, profile: &str) -> Result<Option<Option<String>>> {
+        if spec.desktop == Some(DesktopIdentity::GithubDesktop) {
+            let snap = Vault::open(&self.paths)?.read(&def.id, profile)?;
+            return Ok(snap.as_ref().map(github_owner));
+        }
         let Some(file) = &spec.file else { return Ok(None) };
+        if let Some(reader) = spec.desktop {
+            // While active, a moved directory normally has no parked copy.
+            let pdir = self.paths.profile_dir(&def.id, profile);
+            let store = MoveStore { profile_dir: &pdir };
+            for item in &def.state {
+                if let StateItem::Dir { mode: DirMode::Move, path, .. } = item {
+                    if let Ok(relative) = expand(file).strip_prefix(expand(path)) {
+                        let slot = store.slot(item);
+                        if slot.try_exists().map_err(|e| Error::io(slot.display(), e))? {
+                            return Ok(Some(crate::desktop_identity::read(reader, Some(&slot.join(relative)))));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
         if !spec.command.is_empty() {
             return Ok(None);
         }
@@ -608,22 +641,41 @@ impl Acswi {
         })
     }
 
+    fn identity_for_save(&self, def: &AppDef) -> Result<Option<String>> {
+        let Some(spec) = &def.identity else { return Ok(None) };
+        let live = native::identity(spec).unwrap_or(None);
+        if spec.desktop.is_some() && live.is_none() {
+            bail!(IdentityMismatch, "Cannot identify one signed-in account for {}. Check the sign-in and retry. Nothing was saved.", def.name);
+        }
+        Ok(live)
+    }
+
     /// Refuses to file one account's tokens under another account's profile: fails with
     /// `identity_mismatch` if the app is signed in to a different account than the one
     /// `profile` holds. Returns who is signed in now.
     fn check_identity(&self, def: &AppDef, profile: &str, force: bool) -> Result<Option<String>> {
         let Some(spec) = &def.identity else { return Ok(None) };
-        let live = native::identity(spec).unwrap_or(None);
-        if force {
+        let live = self.identity_for_save(def)?;
+        if force && spec.desktop.is_none() {
             return Ok(live);
         }
         let recorded = self.state()?.app(&def.id).and_then(|a| a.profiles.get(profile)).and_then(|p| p.identity.clone());
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
-        let (differs, owner) = match self.saved_login(def, spec, profile)? {
+        let saved = self.saved_login(def, spec, profile)?;
+        if spec.desktop.is_some() && matches!(saved, Some(None)) {
+            bail!(IdentityMismatch, "Cannot identify the saved account for {profile:?}. Nothing was saved.");
+        }
+        if force {
+            return Ok(live);
+        }
+        if spec.desktop.is_some() && saved.is_none() && recorded.is_none() {
+            bail!(IdentityMismatch, "Cannot verify the owner of {profile:?} for {}. Nothing was saved. Save under a new name or verify the account before using --force.", def.name);
+        }
+        let (differs, owner) = match saved {
             // The sign-in file itself is compared, so "names nobody" counts as a difference.
             // Signed out (no file) is not another account.
             Some(saved) => {
-                let signed_in = spec.file.as_ref().is_some_and(|f| expand(f).is_file());
+                let signed_in = spec.desktop.is_some() || spec.file.as_ref().is_some_and(|f| expand(f).is_file());
                 let equal = match (&saved, &live) {
                     (Some(s), Some(l)) => same(s, l),
                     (s, l) => s.is_none() && l.is_none(),
@@ -648,14 +700,13 @@ impl Acswi {
     }
 
     /// Whether the app is signed in to exactly the account `profile` holds.
-    fn signed_in_as(&self, def: &AppDef, profile: &str) -> Result<bool> {
+    fn signed_in_as(&self, def: &AppDef, profile: &str, live: Option<&str>) -> Result<bool> {
         let Some(spec) = &def.identity else { return Ok(false) };
         let saved = match self.saved_login(def, spec, profile)? {
             Some(s) => s,
             None => self.state()?.app(&def.id).and_then(|a| a.profiles.get(profile)).and_then(|p| p.identity.clone()),
         };
-        let live = native::identity(spec).unwrap_or(None);
-        Ok(matches!((saved, live), (Some(s), Some(l)) if s.eq_ignore_ascii_case(&l)))
+        Ok(matches!((saved, live), (Some(s), Some(l)) if s.eq_ignore_ascii_case(l)))
     }
 
     /// Signed out in the app: the saved sign-in of `profile` is worth more than the nothing
@@ -691,6 +742,7 @@ impl Acswi {
             for item in &def.state {
                 snap.items.push((item.describe(), items::capture(item, &store)?));
             }
+            check_captured(def, &snap, live_identity.as_deref())?;
             vault.write(&vault.path(&def.id, profile), &snap)
         })();
         if let Err(e) = captured {
@@ -798,10 +850,8 @@ impl Acswi {
                 if !self.has_live_state(&def)? {
                     bail!(UnknownProfile, "{} is not signed in, so there is nothing to save", def.name);
                 }
-                match app_state.active.clone() {
-                    Some(active) if active == profile => {
-                        self.check_identity(&def, profile, false)?;
-                    }
+                let identity = match app_state.active.clone() {
+                    Some(active) if active == profile => self.check_identity(&def, profile, false)?,
                     active => {
                         // Another account was signed in to outside acswi: it may get its own
                         // name, and the active profile keeps its saved sign-in.
@@ -818,13 +868,14 @@ impl Acswi {
                             }
                         }
                         // An existing profile is only updated with its own account.
-                        if app_state.profiles.contains_key(profile) && !self.signed_in_as(&def, profile)? {
+                        let live = self.identity_for_save(&def)?;
+                        if app_state.profiles.contains_key(profile) && !self.signed_in_as(&def, profile, live.as_deref())? {
                             bail!(ProfileExists, "{profile:?} already exists for {}", def.name);
                         }
+                        live
                     }
-                }
-                self.snapshot_into(&def, profile)?;
-                let identity = def.identity.as_ref().and_then(|s| native::identity(s).ok().flatten());
+                };
+                self.snapshot_into(&def, profile, identity.as_deref())?;
                 let mut state = self.state()?;
                 let app_state = state.app_mut(&def.id);
                 let p = app_state.profiles.entry(profile.into()).or_default();
@@ -842,7 +893,7 @@ impl Acswi {
     }
 
     /// Copies live state into the vault without clearing it (moved folders are not touched).
-    fn snapshot_into(&self, def: &AppDef, profile: &str) -> Result<()> {
+    fn snapshot_into(&self, def: &AppDef, profile: &str, identity: Option<&str>) -> Result<()> {
         let vault = Vault::open(&self.paths)?;
         let mut snap = Snapshot { app: def.id.clone(), saved: Utc::now(), items: Vec::new() };
         let pdir = self.paths.profile_dir(&def.id, profile);
@@ -855,6 +906,7 @@ impl Acswi {
             }
             snap.items.push((item.describe(), items::capture(item, &store)?));
         }
+        check_captured(def, &snap, identity)?;
         vault.write(&vault.path(&def.id, profile), &snap)
     }
 
@@ -871,8 +923,8 @@ impl Acswi {
         if self.keeps_saved(&def, &active)? {
             return Ok(None);
         }
-        self.check_identity(&def, &active, false)?;
-        self.snapshot_into(&def, &active)?;
+        let identity = self.check_identity(&def, &active, false)?;
+        self.snapshot_into(&def, &active, identity.as_deref())?;
         let mut state = self.state()?;
         if let Some(p) = state.app_mut(&def.id).profiles.get_mut(&active) {
             p.saved = Some(Utc::now());
@@ -990,18 +1042,18 @@ impl Acswi {
                     bail!(CommandFailed, "{} is not signed in yet. Sign in, then finish again (or cancel).", def.name);
                 }
                 let was_running = self.ensure_closed(&def, &SwitchOptions { close: true, ..opts.clone() })?.processes > 0;
-                state.app_mut(&def.id).profiles.insert(profile.clone(), Profile::new());
-                self.save_state(&state)?;
-                self.snapshot_into(&def, &profile)?;
-                let identity = def.identity.as_ref().and_then(|s| native::identity(s).ok().flatten());
-                let mut state = self.state()?;
+                let identity = self.identity_for_save(&def)?;
                 let app_state = state.app_mut(&def.id);
-                if let Some(p) = app_state.profiles.get_mut(&profile) {
-                    p.identity = identity;
-                    p.saved = Some(Utc::now());
-                    p.used = Some(Utc::now());
-                    p.expires = def.expiry.as_ref().and_then(expiry::read_live);
+                if app_state.profiles.contains_key(&profile) {
+                    bail!(ProfileExists, "{profile:?} already exists for {}", def.name);
                 }
+                self.snapshot_into(&def, &profile, identity.as_deref())?;
+                let mut p = Profile::new();
+                p.identity = identity;
+                p.saved = Some(Utc::now());
+                p.used = p.saved;
+                p.expires = def.expiry.as_ref().and_then(expiry::read_live);
+                app_state.profiles.insert(profile.clone(), p);
                 app_state.active = Some(profile.clone());
                 app_state.pending = None;
                 self.save_state(&state)?;
@@ -1195,4 +1247,37 @@ fn check_name(name: &str) -> Result<()> {
         bail!(InvalidName, "{name:?} is not a valid profile name (letters, digits, - _ . @; up to 64 characters)");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod desktop_identity_tests {
+    use super::*;
+    use crate::credman::Credential;
+
+    #[test]
+    fn github_desktop_checks_the_captured_target() {
+        let def = AppDef::parse(include_str!("../../../defs/github-desktop.toml"), None).unwrap();
+        assert_eq!(def.identity.as_ref().unwrap().desktop, Some(DesktopIdentity::GithubDesktop));
+        let snapshot = |targets: &[&str]| {
+            let creds = targets.iter().map(|name| Credential {
+                target: name.to_string(), user: "unrelated".into(), comment: String::new(),
+                alias: String::new(), persist: 0, flags: 0, blob: vec![], attributes: vec![], last_written: 0,
+            }).collect();
+            Snapshot {
+                app: def.id.clone(), saved: Utc::now(),
+                items: vec![(def.state[0].describe(), Saved::Credentials(creds))],
+            }
+        };
+        let alice = "GitHub - https://api.github.com/Alice-2";
+        let bob = "GitHub - https://api.github.com/bob";
+        let saved = snapshot(&[alice]);
+        assert_eq!(github_owner(&saved).as_deref(), Some("Alice-2"));
+        check_captured(&def, &saved, Some("alice-2")).unwrap();
+        assert_eq!(check_captured(&def, &saved, Some("bob")).unwrap_err().code, Code::IdentityMismatch);
+        for unknown in [snapshot(&[]), snapshot(&[alice, bob]), snapshot(&["GitHub - https://example.org/bob"]),
+                        snapshot(&["GitHub - https://api.github.com/"]), snapshot(&["GitHub - https://api.github.com/bob/data"])] {
+            assert_eq!(github_owner(&unknown), None);
+            assert!(check_captured(&def, &unknown, Some("bob")).is_err());
+        }
+    }
 }

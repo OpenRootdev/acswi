@@ -10,6 +10,9 @@ detect = ['%LOCALAPPDATA%\GitHubDesktop\GitHubDesktop.exe']
 processes = ["GitHubDesktop.exe"]
 launch = ['%LOCALAPPDATA%\GitHubDesktop\GitHubDesktop.exe']
 
+[identity]
+desktop = "github_desktop"
+
 [[state]]
 kind = "credential"
 pattern = "GitHub - https://*"

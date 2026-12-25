@@ -53,7 +53,10 @@ pub fn present(item: &StateItem) -> Result<bool> {
         StateItem::File { path } => expand(path).is_file(),
         StateItem::Dir { path, mode: DirMode::Move, .. } => expand(path).exists(),
         StateItem::Dir { path, exclude, .. } => !walk(&expand(path), &excludes(exclude)?)?.is_empty(),
-        StateItem::Credential { pattern } => !matching_credentials(pattern)?.is_empty(),
+        StateItem::Credential { pattern } => match credential_glob(pattern)? {
+            None => !credman::list_info(Some(pattern))?.is_empty(),
+            Some(glob) => credman::list_info(None)?.iter().any(|c| glob.is_match(&c.target)),
+        },
         StateItem::Registry { key } => registry::present(key)?,
         StateItem::JsonKey { path, keys } => match read_json(&expand(path))? {
             Some(doc) => keys.iter().any(|k| get_key(&doc, k).is_some()),
@@ -252,9 +255,16 @@ pub fn rollback_moved(item: &StateItem, store: &MoveStore) -> Result<()> {
 // ---------- helpers ----------
 
 pub fn matching_credentials(pattern: &str) -> Result<Vec<Credential>> {
+    match credential_glob(pattern)? {
+        None => credman::read(Some(pattern)),
+        Some(glob) => Ok(credman::read(None)?.into_iter().filter(|c| glob.is_match(&c.target)).collect()),
+    }
+}
+
+fn credential_glob(pattern: &str) -> Result<Option<globset::GlobMatcher>> {
     let simple_prefix = pattern.ends_with('*') && !pattern[..pattern.len() - 1].contains(['*', '?']);
     if simple_prefix || !pattern.contains(['*', '?']) {
-        return credman::read(Some(pattern));
+        return Ok(None);
     }
     let glob = GlobBuilder::new(pattern)
         .case_insensitive(true)
@@ -262,7 +272,7 @@ pub fn matching_credentials(pattern: &str) -> Result<Vec<Credential>> {
         .build()
         .map_err(|e| Error::new(Code::InvalidDefinition, format!("credential pattern {pattern:?}: {e}")))?
         .compile_matcher();
-    Ok(credman::read(None)?.into_iter().filter(|c| glob.is_match(&c.target)).collect())
+    Ok(Some(glob))
 }
 
 fn excludes(patterns: &[String]) -> Result<GlobSet> {
