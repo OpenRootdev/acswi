@@ -7,15 +7,15 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
-use crate::def::{AppDef, Defs, StateItem, Strategy};
+use crate::def::{AppDef, Defs, DirMode, IdentitySpec, StateItem, Strategy};
 use crate::error::{bail, Code, Error, Result};
 use crate::expiry::{self, Expiry};
 use crate::items::{self, MoveStore};
 use crate::native::{self, NativeAccount};
-use crate::paths::{valid_name, Paths};
+use crate::paths::{expand, valid_name, Paths};
 use crate::process::{self, Proc};
 use crate::state::{write_atomic, PendingAdd, Profile, State};
-use crate::vault::{Snapshot, Vault};
+use crate::vault::{Saved, Snapshot, Vault};
 
 const CLOSE_GRACE: Duration = Duration::from_secs(6);
 
@@ -333,9 +333,13 @@ impl Acswi {
         let def = self.def(app)?;
         let state = self.state()?;
         let view = self.view(def, &state);
-        let expected = view.active.as_ref().and_then(|a| {
+        let mut expected = view.active.as_ref().and_then(|a| {
             state.app(&def.id).and_then(|s| s.profiles.get(a)).and_then(|p| p.identity.clone().or(p.account.clone()))
         });
+        // Profiles saved before the definition had an identity have none recorded.
+        if let (None, Some(spec), Some(a)) = (&expected, &def.identity, &view.active) {
+            expected = self.saved_login(def, spec, a).ok().flatten().flatten();
+        }
         let live = self.live_identity(def)?;
         let signed_in = match def.strategy {
             Strategy::Swap => def.state.iter().map(items::present).collect::<Result<Vec<_>>>()?.into_iter().any(|b| b),
@@ -522,6 +526,10 @@ impl Acswi {
         if from.is_none() && self.has_live_state(def)? {
             return Err(self.unsaved(def));
         }
+        // Refuse before closing anything; `save_live` checks again once the app has stopped.
+        if let Some(from) = from.as_ref().filter(|_| opts.close) {
+            self.check_identity(def, from, opts.force)?;
+        }
         let closed = self.ensure_closed(def, opts)?;
         let was_running = closed.processes > 0;
 
@@ -581,6 +589,82 @@ impl Acswi {
         Ok(false)
     }
 
+    /// Who the saved sign-in of `profile` belongs to, read from the vault copy of the
+    /// identity file. `None`: no such copy, so only what was recorded is known.
+    /// `Some(None)`: a saved sign-in that names nobody (an API key).
+    fn saved_login(&self, def: &AppDef, spec: &IdentitySpec, profile: &str) -> Result<Option<Option<String>>> {
+        let Some(file) = &spec.file else { return Ok(None) };
+        if !spec.command.is_empty() {
+            return Ok(None);
+        }
+        let item = StateItem::File { path: file.clone() };
+        if !def.state.iter().any(|i| i.describe() == item.describe()) {
+            return Ok(None);
+        }
+        let snap = Vault::open(&self.paths)?.read(&def.id, profile)?;
+        Ok(match snap.as_ref().and_then(|s| s.get(&item.describe())) {
+            Some(Saved::File(Some(bytes))) => Some(native::identity_in(spec, &String::from_utf8_lossy(bytes))),
+            _ => None,
+        })
+    }
+
+    /// Refuses to file one account's tokens under another account's profile: fails with
+    /// `identity_mismatch` if the app is signed in to a different account than the one
+    /// `profile` holds. Returns who is signed in now.
+    fn check_identity(&self, def: &AppDef, profile: &str, force: bool) -> Result<Option<String>> {
+        let Some(spec) = &def.identity else { return Ok(None) };
+        let live = native::identity(spec).unwrap_or(None);
+        if force {
+            return Ok(live);
+        }
+        let recorded = self.state()?.app(&def.id).and_then(|a| a.profiles.get(profile)).and_then(|p| p.identity.clone());
+        let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
+        let (differs, owner) = match self.saved_login(def, spec, profile)? {
+            // The sign-in file itself is compared, so "names nobody" counts as a difference.
+            // Signed out (no file) is not another account.
+            Some(saved) => {
+                let signed_in = spec.file.as_ref().is_some_and(|f| expand(f).is_file());
+                let equal = match (&saved, &live) {
+                    (Some(s), Some(l)) => same(s, l),
+                    (s, l) => s.is_none() && l.is_none(),
+                };
+                (signed_in && !equal, saved)
+            }
+            None => (matches!((&recorded, &live), (Some(r), Some(l)) if !same(r, l)), recorded),
+        };
+        if differs {
+            let who = live.map(|l| format!("as {l}")).unwrap_or_else(|| "to an account acswi cannot identify".into());
+            let owner = owner.map(|o| format!("belongs to {o}")).unwrap_or_else(|| "holds a different sign-in".into());
+            return Err(Error::new(
+                Code::IdentityMismatch,
+                format!(
+                    "{} is signed in {who}, but the active profile {profile:?} {owner}. Nothing was changed. \
+                     Save this account under its own name with `acswi save {} <name>`, or pass --force to `acswi use` to overwrite {profile:?}.",
+                    def.name, def.id
+                ),
+            ));
+        }
+        Ok(live)
+    }
+
+    /// Whether the app is signed in to exactly the account `profile` holds.
+    fn signed_in_as(&self, def: &AppDef, profile: &str) -> Result<bool> {
+        let Some(spec) = &def.identity else { return Ok(false) };
+        let saved = match self.saved_login(def, spec, profile)? {
+            Some(s) => s,
+            None => self.state()?.app(&def.id).and_then(|a| a.profiles.get(profile)).and_then(|p| p.identity.clone()),
+        };
+        let live = native::identity(spec).unwrap_or(None);
+        Ok(matches!((saved, live), (Some(s), Some(l)) if s.eq_ignore_ascii_case(&l)))
+    }
+
+    /// Signed out in the app: the saved sign-in of `profile` is worth more than the nothing
+    /// that is there now. Moved folders are the profile itself, so they are always taken.
+    fn keeps_saved(&self, def: &AppDef, profile: &str) -> Result<bool> {
+        let moves = def.state.iter().any(|i| matches!(i, StateItem::Dir { mode: DirMode::Move, .. }));
+        Ok(!moves && !self.has_live_state(def)? && self.paths.vault_blob(&def.id, profile).exists())
+    }
+
     /// Saves the live state into `profile` and clears it from the live location.
     /// `next` is only recorded in the journal.
     fn save_live(&self, def: &AppDef, profile: &str, next: Option<&str>, force: bool) -> Result<()> {
@@ -591,25 +675,9 @@ impl Acswi {
             phase: Phase::Saving,
             started: Utc::now(),
         };
-        // Refuse to file one account's tokens under another account's profile.
-        let recorded = self.state()?.app(&def.id).and_then(|a| a.profiles.get(profile)).and_then(|p| p.identity.clone());
-        let live_identity = match &def.identity {
-            Some(spec) => native::identity(spec).unwrap_or(None),
-            None => None,
-        };
+        let live_identity = self.check_identity(def, profile, force)?;
         let live_expiry = def.expiry.as_ref().and_then(expiry::read_live);
-        if let (Some(rec), Some(live)) = (&recorded, &live_identity) {
-            if !rec.eq_ignore_ascii_case(live) && !force {
-                return Err(Error::new(
-                    Code::IdentityMismatch,
-                    format!(
-                        "{} is signed in as {live}, but the active profile {profile:?} belongs to {rec}. Nothing was changed. \
-                         Save this account under its own name with `acswi save {} <name>`, or pass --force to overwrite {profile:?}.",
-                        def.name, def.id
-                    ),
-                ));
-            }
-        }
+        let keep = self.keeps_saved(def, profile)?;
 
         self.write_journal(&journal)?;
         let pdir = self.paths.profile_dir(&def.id, profile);
@@ -617,6 +685,9 @@ impl Acswi {
         let vault = Vault::open(&self.paths)?;
         let mut snap = Snapshot { app: def.id.clone(), saved: Utc::now(), items: Vec::new() };
         let captured: Result<()> = (|| {
+            if keep {
+                return Ok(());
+            }
             for item in &def.state {
                 snap.items.push((item.describe(), items::capture(item, &store)?));
             }
@@ -639,7 +710,7 @@ impl Acswi {
         }
         let mut state = self.state()?;
         let app_state = state.app_mut(&def.id);
-        if let Some(p) = app_state.profiles.get_mut(profile) {
+        if let Some(p) = app_state.profiles.get_mut(profile).filter(|_| !keep) {
             p.saved = Some(Utc::now());
             p.left = p.saved;
             if live_expiry.is_some() {
@@ -724,21 +795,33 @@ impl Acswi {
             }
             Strategy::Env => bail!(Unsupported, "{} uses one folder per profile; use `acswi add`", def.name),
             Strategy::Swap => {
-                if let Some(active) = app_state.active.clone() {
-                    if active != profile {
-                        bail!(
-                            ProfileExists,
-                            "{} is already saved as {active:?}. Use `acswi rename {} {active} {profile}` to rename it.",
-                            def.name,
-                            def.id
-                        );
-                    }
-                }
                 if !self.has_live_state(&def)? {
                     bail!(UnknownProfile, "{} is not signed in, so there is nothing to save", def.name);
                 }
-                if app_state.profiles.contains_key(profile) && app_state.active.as_deref() != Some(profile) {
-                    bail!(ProfileExists, "{profile:?} already exists for {}", def.name);
+                match app_state.active.clone() {
+                    Some(active) if active == profile => {
+                        self.check_identity(&def, profile, false)?;
+                    }
+                    active => {
+                        // Another account was signed in to outside acswi: it may get its own
+                        // name, and the active profile keeps its saved sign-in.
+                        if let Some(active) = active {
+                            match self.check_identity(&def, &active, false) {
+                                Err(e) if e.code == Code::IdentityMismatch => {}
+                                Err(e) => return Err(e),
+                                Ok(_) => bail!(
+                                    ProfileExists,
+                                    "{} is already saved as {active:?}. Use `acswi rename {} {active} {profile}` to rename it.",
+                                    def.name,
+                                    def.id
+                                ),
+                            }
+                        }
+                        // An existing profile is only updated with its own account.
+                        if app_state.profiles.contains_key(profile) && !self.signed_in_as(&def, profile)? {
+                            bail!(ProfileExists, "{profile:?} already exists for {}", def.name);
+                        }
+                    }
                 }
                 self.snapshot_into(&def, profile)?;
                 let identity = def.identity.as_ref().and_then(|s| native::identity(s).ok().flatten());
@@ -765,9 +848,9 @@ impl Acswi {
         let pdir = self.paths.profile_dir(&def.id, profile);
         let store = MoveStore { profile_dir: &pdir };
         for item in &def.state {
-            if let crate::def::StateItem::Dir { mode: crate::def::DirMode::Move, .. } = item {
+            if let StateItem::Dir { mode: DirMode::Move, .. } = item {
                 // Lives in place while active; moved into the profile store on switch.
-                snap.items.push((item.describe(), crate::vault::Saved::Moved(items::present(item)?)));
+                snap.items.push((item.describe(), Saved::Moved(items::present(item)?)));
                 continue;
             }
             snap.items.push((item.describe(), items::capture(item, &store)?));
@@ -785,6 +868,10 @@ impl Acswi {
         let _lock = self.lock()?;
         let state = self.state()?;
         let Some(active) = state.app(&def.id).and_then(|a| a.active.clone()) else { return Ok(None) };
+        if self.keeps_saved(&def, &active)? {
+            return Ok(None);
+        }
+        self.check_identity(&def, &active, false)?;
         self.snapshot_into(&def, &active)?;
         let mut state = self.state()?;
         if let Some(p) = state.app_mut(&def.id).profiles.get_mut(&active) {
@@ -834,6 +921,9 @@ impl Acswi {
                 let previous = app_state.active.clone();
                 if previous.is_none() && self.has_live_state(&def)? {
                     return Err(self.unsaved(&def));
+                }
+                if let Some(prev) = previous.as_ref().filter(|_| opts.close) {
+                    self.check_identity(&def, prev, opts.force)?;
                 }
                 self.ensure_closed(&def, opts)?;
                 if let Some(prev) = &previous {
@@ -941,7 +1031,7 @@ impl Acswi {
                 items::clear(item)?;
             } else {
                 // Discard the half-made sign-in folder.
-                let live = crate::paths::expand(match item {
+                let live = expand(match item {
                     crate::def::StateItem::Dir { path, .. } => path,
                     _ => unreachable!(),
                 });

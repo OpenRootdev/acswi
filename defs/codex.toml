@@ -15,6 +15,15 @@ notes = "Covers the Codex CLI and the Codex desktop app. Closing the desktop app
 processes = ["codex"]
 notes = "Assumes file credential storage (the default)."
 
+# Who is signed in, from the claims of the ID token in auth.json, so that acswi never files
+# one account's login under another's name after a sign-in it did not do. One e-mail can be
+# in several ChatGPT workspaces, so the workspace is part of it. An API key names nobody.
+[identity]
+file = "~/.codex/auth.json"
+jwt = "/tokens/id_token"
+pointer = "/email"
+workspace = "/https:~1~1api.openai.com~1auth/chatgpt_account_id"
+
 [[state]]
 kind = "file"
 path = "~/.codex/auth.json"

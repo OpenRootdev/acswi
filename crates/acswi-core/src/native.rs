@@ -1,5 +1,7 @@
 //! Native strategy (the app keeps several accounts itself) and identity lookups.
 
+use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+use base64::Engine;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -98,11 +100,39 @@ pub fn identity(spec: &IdentitySpec) -> Result<Option<String>> {
     } else {
         return Ok(None);
     };
-    let found = match &spec.pointer {
-        Some(p) => serde_json::from_str::<Value>(text.trim()).ok().and_then(|v| text_at(&v, p)),
-        None => text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string),
+    Ok(identity_in(spec, &text))
+}
+
+/// The identity in `text`: what the command printed, or the contents of the identity file.
+pub fn identity_in(spec: &IdentitySpec, text: &str) -> Option<String> {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    let Some(pointer) = &spec.pointer else {
+        return text.lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string);
     };
-    Ok(found.filter(|s| !s.is_empty()))
+    let mut doc: Value = serde_json::from_str(text).ok()?;
+    if let Some(jwt) = &spec.jwt {
+        doc = claims(doc.pointer(jwt)?.as_str()?)?;
+    }
+    let label = text_at(&doc, pointer).filter(|s| !s.is_empty());
+    let workspace = spec
+        .workspace
+        .as_deref()
+        .and_then(|p| text_at(&doc, p))
+        .filter(|w| !w.is_empty())
+        .map(|w| format!("#{}", w.chars().take(8).collect::<String>()));
+    // A sign-in without a label is still told apart by its workspace.
+    match (label, workspace) {
+        (Some(l), Some(w)) => Some(format!("{l} {w}")),
+        (l, w) => l.or(w),
+    }
+}
+
+/// The claims of a JWT (`header.claims.signature`). The signature is not checked: acswi
+/// only asks the app's own sign-in file who it is for.
+fn claims(jwt: &str) -> Option<Value> {
+    let payload = jwt.split('.').nth(1)?;
+    let bytes = URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 #[cfg(test)]
@@ -118,6 +148,28 @@ mod tests {
             active: Some("/isDefault".into()),
             value: Some("/id".into()),
             switch: vec![],
+        }
+    }
+
+    #[test]
+    fn reads_identity_from_jwt_claims() {
+        let spec = IdentitySpec {
+            jwt: Some("/tokens/id_token".into()),
+            pointer: Some("/email".into()),
+            workspace: Some("/org".into()),
+            ..Default::default()
+        };
+        let file = |token: String| serde_json::json!({ "tokens": { "id_token": token } }).to_string();
+        let jwt = |claims: &str| format!("head.{}.sig", URL_SAFE_NO_PAD.encode(claims));
+        let full = file(jwt(r#"{"email":"a@example.com","org":"0123456789abcdef"}"#));
+        assert_eq!(identity_in(&spec, &full).as_deref(), Some("a@example.com #01234567"));
+        let no_org = file(jwt(r#"{"email":"a@example.com"}"#));
+        assert_eq!(identity_in(&spec, &no_org).as_deref(), Some("a@example.com"));
+        let no_email = file(jwt(r#"{"org":"fedcba9876543210"}"#));
+        assert_eq!(identity_in(&spec, &no_email).as_deref(), Some("#fedcba98"));
+        // Anything unreadable is "unknown", never the raw token.
+        for bad in [file("not-a-jwt".into()), file("a.!!!.c".into()), file(jwt("[]")), "{}".into(), "nonsense".into()] {
+            assert_eq!(identity_in(&spec, &bad), None, "{bad}");
         }
     }
 

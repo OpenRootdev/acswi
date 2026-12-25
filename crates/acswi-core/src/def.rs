@@ -83,6 +83,14 @@ pub struct IdentitySpec {
     /// JSON pointer into the command output or file; without it the first output line is used.
     #[serde(default)]
     pub pointer: Option<String>,
+    /// JSON pointer to a JWT in the output or file; `pointer` and `workspace` then point
+    /// into the token's claims. The token itself is never shown or stored.
+    #[serde(default)]
+    pub jwt: Option<String>,
+    /// JSON pointer to a workspace or organization id, for apps where one `pointer` value
+    /// can have several accounts. Its first 8 characters become part of the identity.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -234,6 +242,9 @@ impl AppDef {
             Strategy::Env if self.env.is_none() => fail("env strategy needs an [env] table".into()),
             _ => Ok(()),
         }?;
+        if self.identity.as_ref().is_some_and(|i| i.pointer.is_none() && (i.jwt.is_some() || i.workspace.is_some())) {
+            return fail("[identity] `jwt` and `workspace` need `pointer`".into());
+        }
         if let Some(e) = &self.expiry {
             e.validate().or_else(fail)?;
         }

@@ -30,8 +30,10 @@ launch    = ""                         # relaunch after switching (GUI apps)
 login     = ["codex", "login"]         # how to sign in a new account
 
 [identity]                             # optional: who is signed in (never a secret)
-command = ["codex", "login", "status"]
-# or: file = "~/.codex/auth.json", pointer = "/tokens/account_id"
+file = "~/.codex/auth.json"            # or: command = ["tool", "whoami", "--json"]
+jwt = "/tokens/id_token"               # optional: pointers below read this token's claims
+pointer = "/email"
+workspace = "/https:~1~1api.openai.com~1auth/chatgpt_account_id"   # optional
 
 [[state]]                              # where sign-in state lives
 kind = "file"                          # file | dir | credential | registry | json_key
@@ -105,7 +107,10 @@ sign in to the app, then shows what changed and writes a draft definition for yo
 3. Write the journal: `{app, from, to, phase}`.
 4. **Save**: read every live state item; if an identity is defined, check it matches the
    active profile (otherwise stop with `identity_mismatch` rather than file one account's
-   tokens under another's name). Encrypt and write to the vault atomically.
+   tokens under another's name). `save` makes the same check, and lets an account that differs
+   from the active profile's be saved under another name. Encrypt and write to the vault
+   atomically. If the app is signed out (no state item is there), the profile keeps the copy
+   it has; a definition with `move` folders is always saved.
 5. **Clear** the live items, **restore** the target's items.
 6. Check the identity of the restored state, update `state.json`, append to the audit log,
    delete the journal, relaunch.

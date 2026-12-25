@@ -31,6 +31,34 @@ path = '%APPDATA%\Slack\Local Storage'
 mode = "move"
 ```
 
+## Identity
+
+With `[identity]`, acswi checks who is signed in before it saves over a profile, and refuses
+(`identity_mismatch`) if that is not the account the profile holds. Without it, an account
+signed in outside acswi is filed under whichever profile was active and replaces its saved
+login, so give a swap app an identity whenever it can tell.
+
+| field | meaning |
+|---|---|
+| `command` or `file` | where to look: a command's output, or a file |
+| `pointer` | JSON pointer to the account label; without it the first output line is used |
+| `jwt` | JSON pointer to a JWT, such as an ID token: `pointer` and `workspace` then read its claims. The token is never shown or stored |
+| `workspace` | JSON pointer to a workspace or organization id, for apps where one e-mail has several accounts. Its first 8 characters are added to the label |
+
+A `/` inside a key is written `~1`. Codex's definition, [`codex.toml`](../defs/codex.toml):
+
+```toml
+[identity]
+file = "~/.codex/auth.json"
+jwt = "/tokens/id_token"
+pointer = "/email"
+workspace = "/https:~1~1api.openai.com~1auth/chatgpt_account_id"
+```
+
+When `file` is also a `file` state item, acswi compares against the saved copy of that file, so
+profiles saved before the definition had an identity are covered, and a sign-in that names
+nobody (an API key) does not pass for a named account.
+
 ## State kinds
 
 | kind | fields | saved as |

@@ -123,7 +123,7 @@ Add `--json` to any command. Output is always `{"ok": true, "data": …}` or
 | 3 | `app_running` | the app is open; retry with `--close` if closing it is fine. `details` lists its processes, and `window: false` on all of them means it runs in the background. With `--close` it means the app could not be closed, and the message says why |
 | 4 | `needs_human` | signing in needs a person (`add`, `learn`) |
 | 5 | `unknown_app`, `unknown_profile` | `details.profiles` lists the valid names |
-| 6 | `unsaved_session`, `identity_mismatch` | the live account is not the one acswi expected; nothing was changed |
+| 6 | `unsaved_session`, `identity_mismatch` | the live account is not the one acswi expected; nothing was changed. If you signed in to another account outside acswi, keep it with `acswi save <app> <new-name>` |
 | 7 | | `acswi check` only: an account has expired or expires soon (the output is still `"ok": true`) |
 | 1 | anything else | see `error.message` |
 

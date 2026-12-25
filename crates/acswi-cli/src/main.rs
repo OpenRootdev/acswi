@@ -728,7 +728,8 @@ fn use_profile(ctx: &Ctx, app: &str, profile: &str, close: bool, relaunch: bool,
 fn save_current_interactively(ctx: &Ctx, app: &str) -> Result<(), Error> {
     let def = ctx.acswi.def(app)?.clone();
     let who = def.identity.as_ref().and_then(|s| acswi_core::native::identity(s).ok().flatten());
-    let suggestion = who.as_deref().map(acswi_core::paths::slug).unwrap_or_else(|| "main".into());
+    // Without the workspace tag some identities carry (`you@example.com #1a2b3c4d`).
+    let suggestion = who.as_deref().and_then(|w| w.split(" #").next()).filter(|w| !w.starts_with('#')).map(acswi_core::paths::slug).unwrap_or_else(|| "main".into());
     println!(
         "{} is signed in{} to an account acswi hasn't saved yet. acswi saves it first, so you can switch back to it.",
         def.name,
