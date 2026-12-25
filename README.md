@@ -37,6 +37,11 @@ Account Switcher (<code>acswi</code>) keeps a saved sign-in for every account yo
 > [!NOTE]
 > Early version. Switching GitHub CLI, Azure CLI, Discord and Cursor is tested on real accounts on Windows; the other built-in apps so far only in automated tests. Linux support is new: it passes the automated tests on Ubuntu and the window runs there, but no app has been switched on real Linux accounts yet.
 
+**Using Claude or Codex?** `claude` switches the standalone Claude Code CLI only.
+Claude Desktop has its own sign-in. A Codex switch can leave web data from the
+previous account on disk. [See what each switch covers](docs/usage.md#claude-and-codex)
+and [what changed in 0.3.0](CHANGELOG.md).
+
 ## How it's different
 
 Most account switchers cover one app, usually Codex or Claude Code. [TcNo Account Switcher](https://github.com/TCNOco/TcNo-Acc-Switcher) covers many, mostly game launchers like Steam, Battle.net and Epic, and is the better pick for those. acswi is made for the tools you work with:
