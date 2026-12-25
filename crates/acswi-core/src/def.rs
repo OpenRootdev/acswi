@@ -72,10 +72,21 @@ impl StateItem {
     }
 }
 
+/// Desktop stores whose owner must be identified before saving.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopIdentity {
+    CursorEmail,
+    DiscordUser,
+    GithubDesktop,
+}
+
 /// How to find out who is signed in. The result must be an account label, never a secret.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IdentitySpec {
+    #[serde(default)]
+    pub desktop: Option<DesktopIdentity>,
     #[serde(default)]
     pub command: Vec<String>,
     #[serde(default)]
@@ -244,6 +255,12 @@ impl AppDef {
         }?;
         if self.identity.as_ref().is_some_and(|i| i.pointer.is_none() && (i.jwt.is_some() || i.workspace.is_some())) {
             return fail("[identity] `jwt` and `workspace` need `pointer`".into());
+        }
+        if let Some(i) = self.identity.as_ref().filter(|i| i.desktop.is_some()) {
+            let needs_path = i.desktop != Some(DesktopIdentity::GithubDesktop);
+            if !i.command.is_empty() || i.pointer.is_some() || i.file.is_some() != needs_path {
+                return fail("desktop identity requires only a file path for Cursor or Discord, and no path for GitHub Desktop".into());
+            }
         }
         if let Some(e) = &self.expiry {
             e.validate().or_else(fail)?;

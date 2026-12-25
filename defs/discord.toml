@@ -9,6 +9,10 @@ processes = ["Discord.exe"]
 launch = ['%LOCALAPPDATA%\Discord\Update.exe', "--processStart", "Discord.exe"]
 notes = "Profiles only work on this PC and Windows user (Electron safeStorage)."
 
+[identity]
+desktop = "discord_user"
+file = '%APPDATA%\discord\Local Storage\leveldb'
+
 [[state]]
 kind = "dir"
 path = '%APPDATA%\discord\Local Storage'
@@ -20,6 +24,10 @@ detect = ["discord", "/usr/share/discord/Discord"]
 processes = ["Discord"]
 launch = ["discord"]
 notes = "Profiles only work for this Linux user, whose keyring holds Discord's encryption key."
+
+[os.linux.identity]
+desktop = "discord_user"
+file = '~/.config/discord/Local Storage/leveldb'
 
 [[os.linux.state]]
 kind = "dir"

@@ -5,6 +5,7 @@
 
 pub mod credman;
 pub mod def;
+mod desktop_identity;
 #[cfg(windows)]
 pub mod dpapi;
 pub mod engine;

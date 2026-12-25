@@ -89,6 +89,9 @@ pub fn switch(spec: &NativeSpec, value: &str) -> Result<()> {
 /// Who is signed in right now, if the definition says how to tell. `Ok(None)` = signed out
 /// or unknown.
 pub fn identity(spec: &IdentitySpec) -> Result<Option<String>> {
+    if let Some(reader) = spec.desktop {
+        return Ok(crate::desktop_identity::read(reader, spec.file.as_deref().map(expand).as_deref()));
+    }
     let text = if !spec.command.is_empty() {
         let out = process::run(&spec.command)?;
         out.stdout

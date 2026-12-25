@@ -44,6 +44,11 @@ login, so give a swap app an identity whenever it can tell.
 | `pointer` | JSON pointer to the account label; without it the first output line is used |
 | `jwt` | JSON pointer to a JWT, such as an ID token: `pointer` and `workspace` then read its claims. The token is never shown or stored |
 | `workspace` | JSON pointer to a workspace or organization id, for apps where one e-mail has several accounts. Its first 8 characters are added to the label |
+| `desktop` | `cursor_email` reads the SQLite database at `file`. `discord_user` reads the LevelDB directory at `file`. `github_desktop` checks the single matching GitHub.com credential name and takes no path. |
+
+These three readers stop a save or switch when the live account cannot be identified, even
+with `--force`. Moved folders live in place while active. If an app has already changed
+those files, acswi cannot reconstruct the old login from the profile name.
 
 A `/` inside a key is written `~1`. Codex's definition, [`codex.toml`](../defs/codex.toml):
 
