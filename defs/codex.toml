@@ -1,11 +1,15 @@
-# Codex CLI keeps its sign-in in ~/.codex/auth.json (default file storage).
+# Codex keeps its sign-in in ~/.codex/auth.json (default file storage). The Codex CLI and
+# the Codex desktop app share it, so both are closed before switching. The desktop app runs
+# as ChatGPT.exe from its Microsoft Store package and keeps running in the background
+# (automations) with no window; it is found by its install folder, and the codex.exe,
+# node.exe and helper processes it starts are closed with it.
 id = "codex"
-name = "Codex CLI"
+name = "Codex"
 strategy = "swap"
 detect = ["codex"]
-processes = ["codex.exe"]
+processes = ["codex.exe", '*\WindowsApps\OpenAI.Codex_*']
 login = ["codex", "login"]
-notes = "Assumes file credential storage (the default). With cli_auth_credentials_store = \"keyring\", add a credential item."
+notes = "Covers the Codex CLI and the Codex desktop app. Closing the desktop app stops its automations until you open it again. Assumes file credential storage (the default); with cli_auth_credentials_store = \"keyring\", add a credential item."
 
 [os.linux]
 processes = ["codex"]

@@ -13,6 +13,20 @@ pub struct Proc {
     pub pid: u32,
     pub name: String,
     pub path: String,
+    /// Has a visible window (Windows only; always false elsewhere).
+    pub window: bool,
+    #[serde(skip)]
+    pub parent: u32,
+    /// When it started, in the system's own units; 0 if unknown. Tells a real parent from an
+    /// unrelated process that got a dead parent's pid.
+    #[serde(skip)]
+    pub started: u64,
+}
+
+impl Proc {
+    fn child_of(&self, p: &Proc) -> bool {
+        self.parent == p.pid && self.pid != p.pid && (self.started == 0 || p.started == 0 || self.started >= p.started)
+    }
 }
 
 /// `*` wildcard match, case-insensitive.
@@ -48,44 +62,159 @@ fn matches(spec: &str, p: &Proc) -> bool {
     }
 }
 
+fn matching(all: &[Proc], specs: &[String]) -> Vec<Proc> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    let me = std::process::id();
+    all.iter().filter(|p| p.pid != me && specs.iter().any(|s| matches(s, p))).cloned().collect()
+}
+
 /// Running processes that match any of the definition's process specs.
 pub fn find(specs: &[String]) -> Vec<Proc> {
     if specs.is_empty() {
         return Vec::new();
     }
-    let me = std::process::id();
-    sys::snapshot().into_iter().filter(|p| p.pid != me && specs.iter().any(|s| matches(s, p))).collect()
+    matching(&sys::snapshot(), specs)
 }
 
-/// Asks the app to close (like clicking X), waits, then ends whatever is left.
-/// Returns how many processes had to be force-closed.
-pub fn close(specs: &[String], grace: Duration) -> Result<usize> {
-    let running = find(specs);
-    if running.is_empty() {
-        return Ok(0);
+/// The processes that make up the running app: the matching ones and everything they
+/// started. Only goes down the tree, never up: a matching process's parent may be a terminal
+/// or the desktop shell. Roots (whose parent is not part of the app) come first.
+pub fn tree(all: &[Proc], specs: &[String]) -> Vec<Proc> {
+    let me = std::process::id();
+    let mut set = matching(all, specs);
+    let mut i = 0;
+    while i < set.len() {
+        let parent = set[i].clone();
+        for c in all.iter().filter(|c| c.child_of(&parent) && c.pid != me) {
+            if !set.iter().any(|s| s.pid == c.pid) {
+                set.push(c.clone());
+            }
+        }
+        i += 1;
     }
-    sys::ask_to_close(&running.iter().map(|p| p.pid).collect::<Vec<_>>());
+    let (mut roots, rest): (Vec<Proc>, Vec<Proc>) =
+        set.iter().cloned().partition(|p| !set.iter().any(|q| p.child_of(q)));
+    roots.extend(rest);
+    roots
+}
+
+/// The running app's processes ([`tree`]), from a fresh look at what runs.
+pub fn running(specs: &[String]) -> Vec<Proc> {
+    if specs.is_empty() {
+        return Vec::new();
+    }
+    tree(&sys::snapshot(), specs)
+}
+
+/// The process `pid` and its ancestors, nearest first.
+fn ancestry(all: &[Proc], pid: u32) -> Vec<Proc> {
+    let mut out: Vec<Proc> = Vec::new();
+    let mut cur = all.iter().find(|p| p.pid == pid);
+    while let Some(p) = cur {
+        out.push(p.clone());
+        cur = all.iter().find(|q| p.child_of(q) && !out.iter().any(|o| o.pid == q.pid));
+    }
+    out
+}
+
+/// The outermost process of `set` that `pid` runs inside (the app, not the shell it started).
+fn host_of(all: &[Proc], pid: u32, set: &[Proc]) -> Option<Proc> {
+    ancestry(all, pid).into_iter().skip(1).filter(|a| set.iter().any(|p| p.pid == a.pid)).last()
+}
+
+/// What closing an app took.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct Closed {
+    /// Processes that were running.
+    pub processes: usize,
+    /// Processes that did not close when asked and were ended.
+    pub forced: usize,
+    /// None of them had a window: the app was running in the background.
+    pub background: bool,
+}
+
+fn describe(p: &Proc) -> String {
+    format!("{} (pid {})", p.name, p.pid)
+}
+
+/// What is still running of `set`, plus anything matching `specs` that started since.
+fn remaining(specs: &[String], set: &[Proc]) -> Vec<Proc> {
+    let now = sys::snapshot();
+    let mut out = tree(&now, specs);
+    for p in now.iter().filter(|p| set.iter().any(|s| s.pid == p.pid && s.started == p.started)) {
+        if !out.iter().any(|o| o.pid == p.pid) {
+            out.push(p.clone());
+        }
+    }
+    out
+}
+
+/// Asks the app to close (like clicking X on each of its windows, or SIGTERM), waits, then
+/// ends whatever is left of it, starting with the processes that started the rest so a
+/// supervisor can't start its children again.
+pub fn close(specs: &[String], grace: Duration) -> Result<Closed> {
+    let all = sys::snapshot();
+    let set = tree(&all, specs);
+    if set.is_empty() {
+        return Ok(Closed::default());
+    }
+    // From a terminal inside the app (an agent's shell in Codex or Cursor), closing the app
+    // would end acswi halfway through a switch.
+    if let Some(host) = host_of(&all, std::process::id(), &set) {
+        return Err(Error::new(
+            Code::AppRunning,
+            format!(
+                "acswi is running inside the app ({}), so closing the app would end acswi too. \
+                 Run acswi from a terminal outside the app, or quit the app yourself first.",
+                describe(&host)
+            ),
+        )
+        .with(serde_json::to_value(&set).unwrap()));
+    }
+    let background = !set.iter().any(|p| p.window);
+    sys::ask_to_close(&set.iter().map(|p| p.pid).collect::<Vec<_>>());
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if find(specs).is_empty() {
-            return Ok(0);
+        if remaining(specs, &set).is_empty() {
+            return Ok(Closed { processes: set.len(), forced: 0, background });
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    let left = find(specs);
-    for p in &left {
-        sys::kill(p.pid);
+    let survivors = remaining(specs, &set);
+    let mut failed: Vec<(u32, String)> = Vec::new();
+    for p in &survivors {
+        if let Err(why) = sys::kill(p.pid) {
+            failed.push((p.pid, why));
+        }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
-    while Instant::now() < deadline {
-        if find(specs).is_empty() {
+    loop {
+        let still = remaining(specs, &survivors);
+        if still.is_empty() {
             // Give the OS a moment to release file handles.
             std::thread::sleep(Duration::from_millis(300));
-            return Ok(left.len());
+            return Ok(Closed { processes: set.len(), forced: survivors.len(), background });
+        }
+        if Instant::now() >= deadline {
+            let reasons: Vec<String> = still
+                .iter()
+                .take(4)
+                .map(|p| match failed.iter().find(|(pid, _)| *pid == p.pid) {
+                    Some((_, why)) => format!("{} could not be ended: {why}", describe(p)),
+                    None if !survivors.iter().any(|s| s.pid == p.pid) => {
+                        format!("{} started again after acswi ended the app (something restarts it)", describe(p))
+                    }
+                    None => format!("{} was ended but has not exited yet", describe(p)),
+                })
+                .collect();
+            let more = if still.len() > 4 { format!(" ({} more processes)", still.len() - 4) } else { String::new() };
+            return Err(Error::new(Code::AppRunning, format!("The app did not close: {}{more}.", reasons.join("; ")))
+                .with(serde_json::to_value(&still).unwrap()));
         }
         std::thread::sleep(Duration::from_millis(100));
     }
-    Err(Error::new(Code::AppRunning, "The app did not close").with(serde_json::to_value(find(specs)).unwrap()))
 }
 
 /// Starts a GUI app detached from acswi.
@@ -142,12 +271,12 @@ mod sys {
     use std::os::windows::process::CommandExt;
     use std::process::{Child, Command};
 
-    use windows_sys::Win32::Foundation::{CloseHandle, HWND, INVALID_HANDLE_VALUE, LPARAM};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, FILETIME, HWND, INVALID_HANDLE_VALUE, LPARAM};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::Threading::{
-        OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
+        GetProcessTimes, OpenProcess, QueryFullProcessImageNameW, TerminateProcess, PROCESS_NAME_WIN32,
         PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -162,6 +291,7 @@ mod sys {
 
     pub fn snapshot() -> Vec<Proc> {
         let mut out = Vec::new();
+        let windowed = visible_window_pids();
         unsafe {
             let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
             if snap == INVALID_HANDLE_VALUE {
@@ -173,7 +303,9 @@ mod sys {
             while ok != 0 {
                 let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
                 let name = String::from_utf16_lossy(&entry.szExeFile[..len]);
-                out.push(Proc { pid: entry.th32ProcessID, path: image_path(entry.th32ProcessID), name });
+                let pid = entry.th32ProcessID;
+                let (path, started) = image_info(pid);
+                out.push(Proc { pid, name, path, window: windowed.contains(&pid), parent: entry.th32ParentProcessID, started });
                 ok = Process32NextW(snap, &mut entry);
             }
             CloseHandle(snap);
@@ -181,34 +313,62 @@ mod sys {
         out
     }
 
-    fn image_path(pid: u32) -> String {
+    fn filetime(ft: FILETIME) -> u64 {
+        ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
+    }
+
+    /// The executable's path and when the process started (empty and 0 if it can't be opened).
+    fn image_info(pid: u32) -> (String, u64) {
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
-                return String::new();
+                return (String::new(), 0);
             }
             let mut buf = [0u16; 1024];
             let mut len = buf.len() as u32;
-            let ok = QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len);
+            let path = if QueryFullProcessImageNameW(h, PROCESS_NAME_WIN32, buf.as_mut_ptr(), &mut len) != 0 {
+                String::from_utf16_lossy(&buf[..len as usize])
+            } else {
+                String::new()
+            };
+            let mut times: [FILETIME; 4] = std::mem::zeroed();
+            let [created, exited, kernel, user] = &mut times;
+            let started = if GetProcessTimes(h, created, exited, kernel, user) != 0 { filetime(*created) } else { 0 };
             CloseHandle(h);
-            if ok == 0 {
-                return String::new();
-            }
-            String::from_utf16_lossy(&buf[..len as usize])
+            (path, started)
         }
+    }
+
+    unsafe extern "system" fn collect_visible(hwnd: HWND, lparam: LPARAM) -> i32 {
+        let pids = &mut *(lparam as *mut Vec<u32>);
+        if IsWindowVisible(hwnd) != 0 {
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, &mut pid);
+            pids.push(pid);
+        }
+        1
+    }
+
+    fn visible_window_pids() -> Vec<u32> {
+        let mut pids: Vec<u32> = Vec::new();
+        unsafe {
+            EnumWindows(Some(collect_visible), &mut pids as *mut Vec<u32> as LPARAM);
+        }
+        pids
     }
 
     unsafe extern "system" fn post_close(hwnd: HWND, lparam: LPARAM) -> i32 {
         let pids = &*(lparam as *const Vec<u32>);
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
-        if pids.contains(&pid) && IsWindowVisible(hwnd) != 0 {
+        // Hidden windows too: a tray app's main window is hidden while it runs in the background.
+        if pids.contains(&pid) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         1
     }
 
-    /// Sends WM_CLOSE to the processes' visible windows.
+    /// Sends WM_CLOSE to the processes' top-level windows.
     pub fn ask_to_close(pids: &[u32]) {
         let pids = pids.to_vec();
         unsafe {
@@ -216,14 +376,30 @@ mod sys {
         }
     }
 
-    pub fn kill(pid: u32) {
-        unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-            if !h.is_null() {
-                TerminateProcess(h, 1);
-                CloseHandle(h);
+    pub fn kill(pid: u32) -> Result<(), String> {
+        fn reason(code: u32) -> String {
+            match code {
+                5 => "access denied (it may run as administrator or as a service)".into(),
+                n => format!("Windows error {n}"),
             }
         }
+        unsafe {
+            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if h.is_null() {
+                // 87: no such process any more.
+                return match GetLastError() {
+                    87 => Ok(()),
+                    n => Err(reason(n)),
+                };
+            }
+            let ok = TerminateProcess(h, 1);
+            let err = GetLastError();
+            CloseHandle(h);
+            if ok == 0 {
+                return Err(reason(err));
+            }
+        }
+        Ok(())
     }
 
     pub fn detach(cmd: &mut Command) {
@@ -265,8 +441,17 @@ mod sys {
                 Some(n) if !n.is_empty() => n.to_string(),
                 _ => std::fs::read_to_string(dir.join("comm")).unwrap_or_default().trim_end().to_string(),
             };
+            // Parent and start time follow the command name, which may itself contain ") ".
+            let stat = std::fs::read_to_string(dir.join("stat")).unwrap_or_default();
+            let fields: Vec<&str> = stat.rsplit_once(") ").map(|(_, rest)| rest.split(' ').collect()).unwrap_or_default();
+            // A zombie has exited and only waits for its parent to collect it.
+            if fields.first() == Some(&"Z") {
+                continue;
+            }
+            let parent = fields.get(1).and_then(|f| f.parse().ok()).unwrap_or(0);
+            let started = fields.get(19).and_then(|f| f.parse().ok()).unwrap_or(0);
             if !name.is_empty() {
-                out.push(Proc { pid, name, path });
+                out.push(Proc { pid, name, path, window: false, parent, started });
             }
         }
         out
@@ -275,16 +460,18 @@ mod sys {
     #[cfg(not(target_os = "linux"))]
     pub fn snapshot() -> Vec<Proc> {
         let uid = unsafe { libc::getuid() }.to_string();
-        let Ok(out) = Command::new("ps").args(["-x", "-U", &uid, "-o", "pid=,comm="]).output() else {
+        let Ok(out) = Command::new("ps").args(["-x", "-U", &uid, "-o", "pid=,ppid=,comm="]).output() else {
             return Vec::new();
         };
         String::from_utf8_lossy(&out.stdout)
             .lines()
             .filter_map(|line| {
-                let (pid, path) = line.trim_start().split_once(' ')?;
-                let path = path.trim().to_string();
+                let mut parts = line.split_whitespace();
+                let pid = parts.next()?.parse().ok()?;
+                let parent = parts.next()?.parse().ok()?;
+                let path = parts.collect::<Vec<_>>().join(" ");
                 let name = path.rsplit('/').next().unwrap_or(&path).to_string();
-                Some(Proc { pid: pid.parse().ok()?, name, path })
+                Some(Proc { pid, name, path, window: false, parent, started: 0 })
             })
             .collect()
     }
@@ -296,8 +483,16 @@ mod sys {
         }
     }
 
-    pub fn kill(pid: u32) {
-        unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) };
+    pub fn kill(pid: u32) -> Result<(), String> {
+        if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0 {
+            return Ok(());
+        }
+        let e = std::io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ESRCH) => Ok(()),
+            Some(libc::EPERM) => Err("not allowed (it belongs to another user)".into()),
+            _ => Err(e.to_string()),
+        }
     }
 
     /// Own process group, so closing the terminal acswi ran in doesn't take the app with it.
@@ -316,7 +511,45 @@ mod sys {
 
 #[cfg(test)]
 mod tests {
-    use super::wildcard;
+    use super::{host_of, tree, wildcard, Proc};
+
+    fn proc(pid: u32, parent: u32, name: &str, started: u64) -> Proc {
+        Proc { pid, name: name.into(), path: format!("/apps/{name}"), window: false, parent, started }
+    }
+
+    #[test]
+    fn tree_goes_down_from_the_app_only() {
+        let all = vec![
+            proc(1, 0, "explorer.exe", 1),
+            proc(10, 1, "ChatGPT.exe", 10),
+            proc(11, 10, "ChatGPT.exe", 11),
+            proc(12, 10, "codex.exe", 12),
+            proc(13, 12, "node.exe", 13),
+            proc(20, 1, "terminal.exe", 5),
+            // Got the pid of a process that ended before it started: not the app's child.
+            proc(14, 99, "other.exe", 3),
+            proc(99, 1, "late.exe", 50),
+            // Started before pid 12 existed, so 12 is a reused pid, not its parent.
+            proc(15, 12, "stale.exe", 2),
+        ];
+        let set = tree(&all, &["ChatGPT.exe".into()]);
+        let pids: Vec<u32> = set.iter().map(|p| p.pid).collect();
+        assert_eq!(pids[0], 10, "the root comes first");
+        let mut sorted = pids.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, [10, 11, 12, 13]);
+        // A CLI started from a terminal: its terminal is never part of it.
+        let set = tree(&all, &["codex.exe".into()]);
+        assert_eq!(set.iter().map(|p| p.pid).collect::<Vec<_>>(), [12, 13]);
+    }
+
+    #[test]
+    fn refuses_to_close_the_app_acswi_runs_in() {
+        let all = vec![proc(10, 1, "Codex.exe", 10), proc(30, 10, "pwsh.exe", 30), proc(31, 30, "acswi.exe", 31)];
+        let set = tree(&all, &["Codex.exe".into()]);
+        assert_eq!(host_of(&all, 31, &set).map(|p| p.pid), Some(10));
+        assert!(host_of(&all, 31, &tree(&all, &["Other.exe".into()])).is_none());
+    }
 
     #[test]
     fn wildcards() {
@@ -325,6 +558,60 @@ mod tests {
         assert!(wildcard("discord.exe", "Discord.exe"));
         assert!(wildcard("git*.exe", "GitHubDesktop.exe"));
         assert!(wildcard("*/.local/share/claude/versions/*", "/home/k/.local/share/claude/versions/2.1.3"));
+    }
+
+    /// A windowless app whose main process ignores requests to close and starts its child
+    /// again whenever it ends, like a tray app with a supervisor. acswi must end the whole
+    /// tree, parent first.
+    #[test]
+    fn ends_a_windowless_app_that_restarts_its_child() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (parent, child) = if cfg!(windows) {
+            ("acswi-test-parent.exe", "acswi-test-child.exe")
+        } else {
+            ("acswi-test-parent", "acswi-test-child")
+        };
+        let (parent_exe, child_exe) = (tmp.path().join(parent), tmp.path().join(child));
+        let mut cmd;
+        if cfg!(windows) {
+            let sys = std::path::PathBuf::from(std::env::var("SystemRoot").unwrap()).join("System32");
+            std::fs::copy(sys.join("cmd.exe"), &parent_exe).unwrap();
+            std::fs::copy(sys.join("PING.EXE"), &child_exe).unwrap();
+            cmd = std::process::Command::new(&parent_exe);
+            cmd.args(["/d", "/c"]);
+            // cmd.exe reads its own quoting, so the loop goes in as written; no window.
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.raw_arg(format!("\"for /l %i in () do @\"{}\" -n 60 127.0.0.1 >nul\"", child_exe.display()));
+                cmd.creation_flags(0x0800_0000);
+            }
+        } else {
+            std::fs::copy(crate::paths::which("sh").unwrap(), &parent_exe).unwrap();
+            std::fs::copy(crate::paths::which("sleep").unwrap(), &child_exe).unwrap();
+            cmd = std::process::Command::new(&parent_exe);
+            // Ignored signals stay ignored in the child, so SIGTERM leaves both running.
+            cmd.args(["-c", &format!("trap '' TERM; while true; do '{}' 60; done", child_exe.display())]);
+        }
+        let mut app = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
+        let spec = vec![parent.to_string()];
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let set = loop {
+            let set = super::running(&spec);
+            if set.iter().any(|p| p.name.eq_ignore_ascii_case(child)) || std::time::Instant::now() > deadline {
+                break set;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        };
+        assert_eq!(set.first().map(|p| p.pid), Some(app.id()), "the parent is the root");
+        assert!(set.iter().any(|p| p.name.eq_ignore_ascii_case(child)), "its child is part of the app: {set:?}");
+        assert!(!set.iter().any(|p| p.window));
+        let closed = super::close(&spec, std::time::Duration::from_millis(800)).unwrap();
+        let _ = app.wait();
+        assert!(closed.background);
+        assert!(closed.forced >= 2, "{closed:?}");
+        assert!(super::running(&spec).is_empty());
+        assert!(super::find(&[child.to_string()]).is_empty(), "the child was ended too");
     }
 
     #[cfg(unix)]
@@ -339,6 +626,6 @@ mod tests {
         assert!(super::find(&spec).iter().any(|p| p.pid == child.id()));
         // `sleep` exits on SIGTERM, so nothing has to be force-closed.
         std::thread::spawn(move || child.wait());
-        assert_eq!(super::close(&spec, std::time::Duration::from_secs(3)).unwrap(), 0);
+        assert_eq!(super::close(&spec, std::time::Duration::from_secs(3)).unwrap().forced, 0);
     }
 }

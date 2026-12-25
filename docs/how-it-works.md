@@ -7,7 +7,7 @@
 | GitHub CLI (`gh`) | its own account list (`gh auth switch`) |
 | Azure CLI (`az`) | its own account list (`az account set`); profile = user |
 | Claude Code (`claude`) | swaps the `claudeAiOauth` entry in `~/.claude/.credentials.json` and the `oauthAccount` entry in `~/.claude.json`; MCP server sign-ins in the same file stay put |
-| Codex CLI (`codex`) | swaps `~/.codex/auth.json` |
+| Codex (`codex`) | swaps `~/.codex/auth.json`, shared by the Codex CLI and the Codex desktop app; both are closed first |
 | GitHub Desktop (Windows only) | swaps its Credential Manager entries and its `Local Storage` folder |
 | Discord | swaps its `Local Storage` folder |
 | Cursor | swaps `User\globalStorage` (sign-in and chat history) and its session folders; settings stay shared |
@@ -16,7 +16,11 @@
 
 1. acswi takes a lock, so the CLI, the app and agents never switch at the same time.
 2. If the app is running it is asked to close (a normal window close on Windows, `SIGTERM` on
-   Linux), then force-closed after 6 seconds (many Electron apps only hide to the tray).
+   Linux), then force-closed after 6 seconds (many Electron apps only hide to the tray). The
+   app is every process that matches its definition plus everything those started, so helpers
+   like Codex's `codex.exe` and MCP servers close with it; acswi ends the processes that started
+   the rest first, so nothing can start them again. It never goes up the tree to the terminal or
+   the desktop the app was started from, and refuses when acswi itself runs inside the app.
 3. The live sign-in is **saved back into the active profile first**. Apps that rotate refresh
    tokens (Claude Code, Codex, most OAuth apps) keep working because the newest token is what
    gets stored. If the app reports a different account than the profile expects, acswi stops

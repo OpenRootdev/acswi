@@ -63,6 +63,8 @@ pub struct AppView {
     pub strategy: Strategy,
     pub installed: bool,
     pub running: bool,
+    /// Running with no window: closing it ends whatever it is doing in the background.
+    pub background: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active: Option<String>,
     pub profiles: Vec<ProfileView>,
@@ -85,8 +87,18 @@ pub struct SwitchReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     pub closed: bool,
+    /// Processes that did not close when asked and were ended.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub forced: usize,
+    /// The app was running in the background with no window when acswi closed it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub background: bool,
     pub relaunched: bool,
     pub changed: bool,
+}
+
+fn is_zero(n: &usize) -> bool {
+    *n == 0
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -294,6 +306,7 @@ impl Acswi {
                 pv.expiry = expiry::combine(spec, stored, idle_since);
             }
         }
+        let running = process::find(&def.processes);
         let unsaved = def.strategy == Strategy::Swap
             && installed
             && active.is_none()
@@ -304,7 +317,8 @@ impl Acswi {
             name: def.name.clone(),
             strategy: def.strategy,
             installed,
-            running: !process::find(&def.processes).is_empty(),
+            running: !running.is_empty(),
+            background: !running.is_empty() && !running.iter().any(|p| p.window),
             active,
             profiles,
             pending_add: app_state.pending.map(|p| p.profile),
@@ -429,6 +443,8 @@ impl Acswi {
             to: name,
             identity: Some(account),
             closed: false,
+            forced: 0,
+            background: false,
             relaunched: false,
             changed,
         })
@@ -460,20 +476,24 @@ impl Acswi {
         .with(serde_json::json!({ "profiles": names }))
     }
 
-    fn ensure_closed(&self, def: &AppDef, opts: &SwitchOptions) -> Result<bool> {
-        let running = process::find(&def.processes);
+    fn ensure_closed(&self, def: &AppDef, opts: &SwitchOptions) -> Result<process::Closed> {
+        let running = process::running(&def.processes);
         if running.is_empty() {
-            return Ok(false);
+            return Ok(process::Closed::default());
         }
         if !opts.close {
-            return Err(Error::new(
-                Code::AppRunning,
-                format!("{} is running. Close it first, or pass --close to let acswi close it.", def.name),
-            )
-            .with(serde_json::to_value(&running).unwrap()));
+            let message = if running.iter().any(|p| p.window) {
+                format!("{} is running. Close it first, or pass --close to let acswi close it.", def.name)
+            } else {
+                format!(
+                    "{} is running in the background with no window ({} processes). acswi can end it with --close, which also stops anything it is doing in the background, such as automations or agents.",
+                    def.name,
+                    running.len()
+                )
+            };
+            return Err(Error::new(Code::AppRunning, message).with(serde_json::to_value(&running).unwrap()));
         }
-        process::close(&def.processes, CLOSE_GRACE)?;
-        Ok(true)
+        process::close(&def.processes, CLOSE_GRACE).map_err(|e| Error { message: format!("{}: {}", def.name, e.message), ..e })
     }
 
     fn switch_swap(&self, def: &AppDef, profile: &str, opts: &SwitchOptions) -> Result<SwitchReport> {
@@ -493,6 +513,8 @@ impl Acswi {
                 to: profile.into(),
                 identity: app_state.profiles[profile].identity.clone(),
                 closed: false,
+                forced: 0,
+                background: false,
                 relaunched: false,
                 changed: false,
             });
@@ -500,7 +522,8 @@ impl Acswi {
         if from.is_none() && self.has_live_state(def)? {
             return Err(self.unsaved(def));
         }
-        let was_running = self.ensure_closed(def, opts)?;
+        let closed = self.ensure_closed(def, opts)?;
+        let was_running = closed.processes > 0;
 
         if let Some(from) = &from {
             self.save_live(def, from, Some(profile), opts.force)?;
@@ -526,7 +549,17 @@ impl Acswi {
         self.clear_journal();
 
         let relaunched = was_running && opts.relaunch && !def.launch.is_empty() && process::launch(&def.launch).is_ok();
-        Ok(SwitchReport { app: def.id.clone(), from, to: profile.into(), identity, closed: was_running, relaunched, changed: true })
+        Ok(SwitchReport {
+            app: def.id.clone(),
+            from,
+            to: profile.into(),
+            identity,
+            closed: was_running,
+            forced: closed.forced,
+            background: closed.background,
+            relaunched,
+            changed: true,
+        })
     }
 
     fn unsaved(&self, def: &AppDef) -> Error {
@@ -660,6 +693,8 @@ impl Acswi {
             to: profile.into(),
             identity: None,
             closed: false,
+            forced: 0,
+            background: false,
             relaunched: false,
         })
     }
@@ -864,7 +899,7 @@ impl Acswi {
                 if !self.has_live_state(&def)? {
                     bail!(CommandFailed, "{} is not signed in yet. Sign in, then finish again (or cancel).", def.name);
                 }
-                let was_running = self.ensure_closed(&def, &SwitchOptions { close: true, ..opts.clone() })?;
+                let was_running = self.ensure_closed(&def, &SwitchOptions { close: true, ..opts.clone() })?.processes > 0;
                 state.app_mut(&def.id).profiles.insert(profile.clone(), Profile::new());
                 self.save_state(&state)?;
                 self.snapshot_into(&def, &profile)?;

@@ -33,6 +33,8 @@ struct ConfirmClose {
     app: String,
     name: String,
     profile: String,
+    /// The app runs with no window, so closing it ends background work.
+    background: bool,
 }
 
 fn changed(handle: &AppHandle, app: &str, message: Option<String>, error: Option<Error>) {
@@ -277,8 +279,11 @@ fn tray_switch(handle: AppHandle, app: String, profile: String) {
             Ok(r) => changed(&handle, &app, Some(format!("Switched to {}", r.to)), None),
             Err(e) if e.code == Code::AppRunning => {
                 let name = Acswi::open().ok().and_then(|a| a.def(&app).ok().map(|d| d.name.clone())).unwrap_or(app.clone());
+                let background = e.details.as_array().is_some_and(|ps| {
+                    !ps.is_empty() && !ps.iter().any(|p| p["window"].as_bool() == Some(true))
+                });
                 show_main(&handle);
-                let _ = handle.emit("acswi://confirm-close", ConfirmClose { app, name, profile });
+                let _ = handle.emit("acswi://confirm-close", ConfirmClose { app, name, profile, background });
                 refresh_tray(handle);
             }
             Err(e) => {

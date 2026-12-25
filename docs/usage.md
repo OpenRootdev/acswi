@@ -37,7 +37,10 @@ acswi doctor                  check the setup, finish an interrupted switch
 ```
 
 If the app is open, acswi asks before closing it (`--close` skips the question) and reopens it
-afterwards.
+afterwards. Some apps keep running in the background with no window, like the Codex desktop app
+(automations) or Discord in the tray. acswi says so before closing one, since closing it also
+stops what it is doing there, and the question defaults to no. `acswi doctor` shows what a switch
+would close for every app that is running.
 
 An unfinished add (for example when the sign-in window was closed) shows up in `acswi`; finish or
 undo it with `acswi add <app> --finish` or `acswi add <app> --cancel`.
@@ -55,7 +58,7 @@ in again`), and the tray marks expiring accounts. `acswi check` lists every acco
 ! Claude Code personal  expires in 3 days
 ✗ GitHub CLI old-job    probably signed out after going unused, sign in again
 
-No expiry date known for Codex CLI, Discord.
+No expiry date known for Codex, Discord.
 ```
 
 It exits with 7 when an account has expired or expires within 7 days (`--days 14` to look further
@@ -74,13 +77,13 @@ the app, then run `acswi save <app>` so the saved copy is the new sign-in.
 
 ## Remote MCP servers
 
-Claude Code and Codex CLI sign in to remote MCP servers (Notion, Figma, Sentry, …) separately
+Claude Code and Codex sign in to remote MCP servers (Notion, Figma, Sentry, …) separately
 from your own account, one sign-in per server. `acswi mcp` lists the remote servers each one
 knows, and `acswi mcp add <client> <server>` gives one server's sign-in its own accounts:
 
 ```
 acswi mcp                     list remote servers and whether they are signed in
-acswi mcp add codex notion    make "notion MCP (Codex CLI)" an app with accounts of its own
+acswi mcp add codex notion    make "notion MCP (Codex)" an app with accounts of its own
 acswi save codex-mcp-notion personal
 acswi add codex-mcp-notion work    signs out, runs `codex mcp login notion`, saves "work"
 acswi codex-mcp-notion personal    switch back
@@ -117,7 +120,7 @@ Add `--json` to any command. Output is always `{"ok": true, "data": …}` or
 | exit | code | meaning |
 |---|---|---|
 | 0 | | done |
-| 3 | `app_running` | the app is open; retry with `--close` if closing it is fine |
+| 3 | `app_running` | the app is open; retry with `--close` if closing it is fine. `details` lists its processes, and `window: false` on all of them means it runs in the background. With `--close` it means the app could not be closed, and the message says why |
 | 4 | `needs_human` | signing in needs a person (`add`, `learn`) |
 | 5 | `unknown_app`, `unknown_profile` | `details.profiles` lists the valid names |
 | 6 | `unsaved_session`, `identity_mismatch` | the live account is not the one acswi expected; nothing was changed |

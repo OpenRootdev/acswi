@@ -189,18 +189,32 @@ function activateOnKey(ev) {
 
 // ------------------------------------------------------------------ actions
 
+// An app_running error lists the app's processes; none with a window means it runs in the
+// background, and closing it ends work the person can't see (automations, agents).
+function inBackground(e) {
+  return Array.isArray(e?.details) && e.details.length > 0 && !e.details.some((p) => p.window);
+}
+
+function closeQuestion(app, background, then) {
+  return background
+    ? {
+        title: `End ${app.name}?`,
+        text: `${app.name} is running in the background with no window. Closing it ends anything it is doing there, such as automations or agents, until you open it again. acswi will then ${then}.`,
+        ok: "End it",
+        danger: true,
+      }
+    : { title: `Close ${app.name}?`, text: `${app.name} is open. acswi will close it, ${then} and open it again.`, ok: "Close and switch" };
+}
+
 async function switchTo(app, profile, row, close = false) {
   row?.classList.add("busy");
   try {
     const r = await invoke("switch_profile", { app: app.id, profile, close });
-    toast(r.changed ? `${app.name} now uses ${r.to}` + (r.relaunched ? " · reopened" : "") : `${app.name} already uses ${r.to}`);
+    const after = r.relaunched ? " · reopened" : r.closed ? " · it was closed" : "";
+    toast(r.changed ? `${app.name} now uses ${r.to}${after}` : `${app.name} already uses ${r.to}`);
   } catch (e) {
     if (e.code === "app_running" && !close) {
-      const ok = await ask({
-        title: `Close ${app.name}?`,
-        text: `${app.name} is open. acswi will close it, switch to ${profile} and open it again.`,
-        ok: "Close and switch",
-      });
+      const ok = await ask(closeQuestion(app, inBackground(e), `switch to ${profile}`));
       if (ok) return switchTo(app, profile, row, true);
     } else if (e.code === "unsaved_session") {
       if (await saveCurrent(app)) return switchTo(app, profile, row, close);
@@ -254,7 +268,10 @@ async function addAccount(app, preset, close = false) {
     await load({ quiet: true });
   } catch (e) {
     if (e.code === "app_running" && !close) {
-      const ok = await ask({ title: `Close ${app.name}?`, text: `${app.name} needs to close before adding an account.`, ok: "Close" });
+      const q = inBackground(e)
+        ? closeQuestion(app, true, "let you sign in another account")
+        : { title: `Close ${app.name}?`, text: `${app.name} needs to close before adding an account.`, ok: "Close" };
+      const ok = await ask(q);
       if (ok) return addAccount(app, name, true);
     } else if (e.code === "unsaved_session") {
       if (await saveCurrent(app)) return addAccount(app, name, close);
@@ -455,11 +472,7 @@ listen("acswi://changed", ({ payload }) => {
 
 listen("acswi://confirm-close", async ({ payload }) => {
   await load({ quiet: true });
-  const ok = await ask({
-    title: `Close ${payload.name}?`,
-    text: `${payload.name} is open. acswi will close it, switch to ${payload.profile} and open it again.`,
-    ok: "Close and switch",
-  });
+  const ok = await ask(closeQuestion({ name: payload.name }, payload.background, `switch to ${payload.profile}`));
   if (!ok) return;
   const app = apps.find((a) => a.id === payload.app) || { id: payload.app, name: payload.name };
   switchTo(app, payload.profile, null, true);

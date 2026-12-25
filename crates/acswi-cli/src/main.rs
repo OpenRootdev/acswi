@@ -553,8 +553,8 @@ fn check(ctx: &Ctx, app: Option<&str>, days: i64) -> Result<(), Error> {
         }
         if bad > 0 {
             println!(
-                "
-{bad} account(s) expired or expire within {days} days. To renew one, switch to it and use it;                  if it was signed out, sign in again in the app and run `acswi save <app>`."
+                "\n{bad} account(s) expired or expire within {days} days. To renew one, switch to it and use it; \
+                 if it was signed out, sign in again in the app and run `acswi save <app>`."
             );
         }
     });
@@ -609,7 +609,7 @@ fn mcp_list(ctx: &Ctx) -> Result<(), Error> {
     let servers = mcp::find(&ctx.acswi.defs);
     ctx.emit(&servers, |servers| {
         if servers.is_empty() {
-            println!("No remote MCP servers found in Claude Code or Codex CLI.");
+            println!("No remote MCP servers found in Claude Code or Codex.");
             return;
         }
         let width = servers.iter().map(|s| s.server.len()).max().unwrap_or(0);
@@ -653,14 +653,50 @@ fn mcp_add(ctx: &Ctx, client: &str, server: &str) -> Result<(), Error> {
 
 // ------------------------------------------------------------------ use / save / add
 
+/// True when an `app_running` error lists processes and none of them has a window: the app
+/// runs in the background, and closing it ends work the person can't see.
+fn in_background(e: &Error) -> bool {
+    e.details.as_array().is_some_and(|ps| !ps.is_empty() && !ps.iter().any(|p| p["window"].as_bool() == Some(true)))
+}
+
+/// Asks before closing an app; for one running in the background, says what that stops and
+/// defaults to no.
+fn confirm_close(name: &str, e: &Error, then: &str) -> bool {
+    if in_background(e) {
+        let n = e.details.as_array().map_or(0, Vec::len);
+        println!(
+            "{YELLOW}!{YELLOW:#} {name} is running in the background with no window ({n} processes). Closing it ends anything it is doing there, such as automations or agents, until you open it again."
+        );
+        confirm(&format!("End {name} and {then}? [y/N] "))
+    } else {
+        confirm(&format!("{name} is open. Close it and {then}? [Y/n] "))
+    }
+}
+
+/// With --close given up front, say before acswi ends an app that runs in the background.
+fn warn_if_background(ctx: &Ctx, app: &str) {
+    let Ok(def) = ctx.acswi.def(app) else { return };
+    let procs = acswi_core::process::running(&def.processes);
+    if !ctx.json && !procs.is_empty() && !procs.iter().any(|p| p.window) {
+        eprintln!(
+            "{YELLOW}!{YELLOW:#} {} is running in the background ({} processes); closing it stops what it is doing there.",
+            def.name,
+            procs.len()
+        );
+    }
+}
+
 fn use_profile(ctx: &Ctx, app: &str, profile: &str, close: bool, relaunch: bool, force: bool) -> Result<(), Error> {
     let mut close = close;
+    if close {
+        warn_if_background(ctx, app);
+    }
     let report = loop {
         match ctx.acswi.switch(app, profile, &ctx.opts(close, relaunch, force)) {
             Ok(r) => break r,
             Err(e) if e.code == Code::AppRunning && !close && ctx.interactive() => {
                 let name = ctx.acswi.def(app)?.name.clone();
-                if !confirm(&format!("{name} is open. Close it and switch? [Y/n] ")) {
+                if !confirm_close(&name, &e, "switch") {
                     return Err(e);
                 }
                 close = true;
@@ -681,6 +717,9 @@ fn use_profile(ctx: &Ctx, app: &str, profile: &str, close: bool, relaunch: bool,
         println!("{GREEN}✓{GREEN:#} {name} now uses {BOLD}{}{BOLD:#}{who}", r.to);
         if r.relaunched {
             println!("  {DIM}{name} was reopened.{DIM:#}");
+        } else if r.closed {
+            let how = if r.background { "was running in the background and " } else { "" };
+            println!("  {DIM}{name} {how}was closed; open it again when you need it.{DIM:#}");
         }
     });
     Ok(())
@@ -731,6 +770,9 @@ fn add(
     login_args: &[String],
 ) -> Result<(), Error> {
     let opts = ctx.opts(close, true, false);
+    if close && !finish && !cancel {
+        warn_if_background(ctx, app);
+    }
     if cancel {
         let back = ctx.acswi.add_cancel(app, &opts)?;
         ctx.emit(serde_json::json!({ "app": app, "cancelled": true, "active": back }), |_| {
@@ -772,7 +814,7 @@ fn add(
         match ctx.acswi.add_begin(app, profile, &opts) {
             Ok(s) => break s,
             Err(e) if e.code == Code::AppRunning && !opts.close => {
-                if !confirm(&format!("{} is open. Close it to sign in a new account? [Y/n] ", def.name)) {
+                if !confirm_close(&def.name, &e, "sign in a new account") {
                     return Err(e);
                 }
                 opts.close = true;
@@ -937,11 +979,20 @@ fn doctor(ctx: &Ctx) -> Result<(), Error> {
             continue;
         }
         let ok = v.warning.is_none() && v.pending_add.is_none();
-        let detail = v
+        let mut detail = v
             .warning
             .clone()
             .or(v.pending_add.as_ref().map(|p| format!("unfinished add of {p:?}")))
             .unwrap_or_else(|| format!("{} account(s)", v.profiles.len()));
+        if v.running {
+            // What switching would close: the app's processes and everything they started.
+            let procs = ctx.acswi.def(&v.id).map(|d| acswi_core::process::running(&d.processes)).unwrap_or_default();
+            let mut names: Vec<&str> = procs.iter().map(|p| p.name.as_str()).collect();
+            names.sort_unstable();
+            names.dedup();
+            let how = if v.background { "running in the background with no window" } else { "open" };
+            detail.push_str(&format!("; {how}, switching closes {} processes ({})", procs.len(), names.join(", ")));
+        }
         checks.push(Check { name: v.name, ok, detail });
     }
     ctx.emit(&checks, |rows| {

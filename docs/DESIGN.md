@@ -23,7 +23,7 @@ side-by-side sessions.
 
 ```toml
 id       = "codex"
-name     = "Codex CLI"
+name     = "Codex"
 strategy = "swap"                      # swap | native | env
 processes = ["codex.exe"]              # must be closed before swapping
 launch    = ""                         # relaunch after switching (GUI apps)

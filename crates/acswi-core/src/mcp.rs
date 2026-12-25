@@ -1,4 +1,4 @@
-//! Sign-ins to remote MCP servers in Claude Code and Codex CLI. Each client keeps one sign-in
+//! Sign-ins to remote MCP servers in Claude Code and Codex. Each client keeps one sign-in
 //! per server, apart from its own account. `acswi mcp add` writes a definition for one
 //! server's sign-in, so it gets accounts of its own and switches on its own.
 //!
@@ -33,7 +33,7 @@ impl Client {
     pub fn name(self) -> &'static str {
         match self {
             Client::Claude => "Claude Code",
-            Client::Codex => "Codex CLI",
+            Client::Codex => "Codex",
         }
     }
 
@@ -157,7 +157,7 @@ fn claude() -> Vec<McpServer> {
         .collect()
 }
 
-// ------------------------------------------------------------------ Codex CLI
+// ------------------------------------------------------------------ Codex
 
 const CODEX_KEYRING: &str = "Codex MCP Credentials";
 

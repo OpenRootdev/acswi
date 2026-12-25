@@ -9,7 +9,9 @@ id = "slack"
 name = "Slack"
 strategy = "swap"                       # swap | native | env
 detect = ['%LOCALAPPDATA%\slack\slack.exe']
-processes = ["slack.exe"]                # closed before swapping
+processes = ["slack.exe"]                # closed before swapping, with everything they started;
+                                         # a path pattern like '*\WindowsApps\Vendor.App_*'
+                                         # matches by install folder
 launch = ['%LOCALAPPDATA%\slack\slack.exe']
 # login = ["tool", "login"]             # CLI tools: how to sign in a new account
 # login_env = { TOOL_NO_PROMPT = "1" }  # environment for the sign-in command only
