@@ -45,6 +45,26 @@ would close for every app that is running.
 An unfinished add (for example when the sign-in window was closed) shows up in `acswi`; finish or
 undo it with `acswi add <app> --finish` or `acswi add <app> --cancel`.
 
+## Claude and Codex
+
+**Claude Code.** The `claude` entry switches the standalone CLI on Windows and Linux.
+It leaves Claude Desktop alone, including Code sessions started inside Desktop.
+
+**Claude Desktop.** Change accounts inside Desktop. For two email addresses,
+[Anthropic recommends signing out and signing back in](https://support.claude.com/en/articles/13189465-log-in-to-your-claude-account).
+acswi cannot switch or verify the Desktop account on Windows or Linux.
+
+**Codex.** With default file storage, the CLI and Windows desktop app share
+`~/.codex/auth.json`. When available, acswi checks the email and workspace in
+that file. This check covers the file alone.
+
+The Windows app also has a web profile under its package's
+`LocalCache\Roaming\Codex`. acswi leaves `Network`, `Partitions` and
+`Local Storage` in place. The previous account's data can remain after a switch.
+Whether a web view stays signed in depends on how Codex handles the change.
+Check the account and workspace in the reopened app before working with private data.
+If they disagree with acswi, use the app's sign-out and sign-in controls.
+
 ## Sign-ins that expire
 
 Sign-ins don't last forever. Some apps store an expiry date next to their tokens, and some

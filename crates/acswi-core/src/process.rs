@@ -121,7 +121,7 @@ fn ancestry(all: &[Proc], pid: u32) -> Vec<Proc> {
 
 /// The outermost process of `set` that `pid` runs inside (the app, not the shell it started).
 fn host_of(all: &[Proc], pid: u32, set: &[Proc]) -> Option<Proc> {
-    ancestry(all, pid).into_iter().skip(1).filter(|a| set.iter().any(|p| p.pid == a.pid)).last()
+    ancestry(all, pid).into_iter().skip(1).rfind(|a| set.iter().any(|p| p.pid == a.pid))
 }
 
 /// What closing an app took.
@@ -594,7 +594,8 @@ mod tests {
             cmd.args(["-c", &format!("trap '' TERM; while true; do '{}' 60; done", child_exe.display())]);
         }
         let mut app = cmd.stdin(std::process::Stdio::null()).stdout(std::process::Stdio::null()).spawn().unwrap();
-        let spec = vec![parent.to_string()];
+        // Only target the executable created by this test, even during concurrent runs.
+        let spec = vec![parent_exe.to_string_lossy().into_owned()];
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         let set = loop {
             let set = super::running(&spec);

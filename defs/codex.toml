@@ -3,6 +3,7 @@
 # as ChatGPT.exe from its Microsoft Store package and keeps running in the background
 # (automations) with no window; it is found by its install folder, and the codex.exe,
 # node.exe and helper processes it starts are closed with it.
+# The desktop web profile stays in place. The identity check below covers auth.json only.
 id = "codex"
 name = "Codex"
 strategy = "swap"

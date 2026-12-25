@@ -117,7 +117,7 @@ fn claude() -> Vec<McpServer> {
         for (key, v) in tokens {
             let name = v.get("serverName").and_then(Value::as_str).unwrap_or_else(|| key.split('|').next().unwrap_or(&key));
             let url = v.get("serverUrl").and_then(Value::as_str).map(str::to_string);
-            merge(&mut found, &name.to_string(), url, Some(key.clone()));
+            merge(&mut found, name, url, Some(key.clone()));
         }
     }
     if let Some(config) = read_json(&expand("~/.claude.json")) {
