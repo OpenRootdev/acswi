@@ -122,7 +122,9 @@ fn exercise(app: &str, text: &str, write: fn(&Path, &str), a: &str, b: &str) {
     let saved = fs::read(&second).unwrap();
     write(&dir, "");
     assert_eq!(save("second").unwrap_err().code, Code::IdentityMismatch);
-    assert_eq!(save("third").unwrap_err().code, Code::IdentityMismatch);
+    let err = save("third").unwrap_err();
+    assert_eq!(err.code, Code::IdentityMismatch);
+    assert!(err.message.contains("quit"));
     let opts = SwitchOptions {
         force: true,
         ..Default::default()
@@ -145,6 +147,12 @@ fn exercise(app: &str, text: &str, write: fn(&Path, &str), a: &str, b: &str) {
     let store = acswi_core::items::MoveStore { profile_dir: &pdir };
     let slot = store.slot(&definition.state[0]);
     write(&slot, a);
+    // 0.2 had no recorded owner for either moved folder.
+    let mut state = acswi_core::state::State::load(&paths.state_file()).unwrap();
+    for p in state.app_mut(app).profiles.values_mut() {
+        p.identity = None;
+    }
+    state.save(&paths.state_file()).unwrap();
     let opts = SwitchOptions::default();
     assert_eq!(
         engine
