@@ -645,7 +645,7 @@ impl Acswi {
         let Some(spec) = &def.identity else { return Ok(None) };
         let live = native::identity(spec).unwrap_or(None);
         if spec.desktop.is_some() && live.is_none() {
-            bail!(IdentityMismatch, "Cannot identify one signed-in account for {}. Check the sign-in and retry. Nothing was saved.", def.name);
+            bail!(IdentityMismatch, "Cannot identify one signed-in account for {}. Nothing was saved. Open {}, sign in to one account, then quit it completely (including the tray) and retry. If this continues, use the app to change accounts.", def.name, def.name);
         }
         Ok(live)
     }
@@ -663,12 +663,25 @@ impl Acswi {
         let same = |a: &str, b: &str| a.eq_ignore_ascii_case(b);
         let saved = self.saved_login(def, spec, profile)?;
         if spec.desktop.is_some() && matches!(saved, Some(None)) {
-            bail!(IdentityMismatch, "Cannot identify the saved account for {profile:?}. Nothing was saved.");
+            bail!(IdentityMismatch, "Cannot identify the saved account for {profile:?}. Nothing was saved. Verify the current sign-in and save it under a new profile name.");
         }
         if force {
             return Ok(live);
         }
         if spec.desktop.is_some() && saved.is_none() && recorded.is_none() {
+            // In 0.2 the active moved folder was the only copy. Bind its readable
+            // owner on first switch, but never infer ownership of a parked copy.
+            if matches!(spec.desktop, Some(DesktopIdentity::CursorEmail | DesktopIdentity::DiscordUser))
+                && self.state()?.app(&def.id).and_then(|a| a.active.as_deref()) == Some(profile)
+            {
+                if let Some(snap) = Vault::open(&self.paths)?.read(&def.id, profile)? {
+                    if def.state.iter().any(|item| matches!(item, StateItem::Dir { path, mode: DirMode::Move, .. }
+                        if spec.file.as_ref().is_some_and(|f| expand(f).starts_with(expand(path))))
+                        && matches!(snap.get(&item.describe()), Some(Saved::Moved(true)))) {
+                        return Ok(live);
+                    }
+                }
+            }
             bail!(IdentityMismatch, "Cannot verify the owner of {profile:?} for {}. Nothing was saved. Save under a new name or verify the account before using --force.", def.name);
         }
         let (differs, owner) = match saved {
@@ -928,6 +941,9 @@ impl Acswi {
         let mut state = self.state()?;
         if let Some(p) = state.app_mut(&def.id).profiles.get_mut(&active) {
             p.saved = Some(Utc::now());
+            if p.identity.is_none() {
+                p.identity = identity;
+            }
             p.expires = def.expiry.as_ref().and_then(expiry::read_live).or(p.expires);
         }
         self.save_state(&state)?;
