@@ -58,6 +58,8 @@ pub struct SwitchOptions {
 pub struct ProfileView {
     pub name: String,
     pub active: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub normal_folder: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
     /// Native accounts the app knows that have no acswi profile yet are listed with
@@ -126,7 +128,8 @@ pub struct StatusView {
     /// Identity recorded for the active profile.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expected_identity: Option<String>,
-    pub signed_in: bool,
+    /// Unknown for folder launchers, which never inspect the sign-in.
+    pub signed_in: Option<bool>,
     pub in_sync: bool,
     pub running: Vec<Proc>,
     /// Accounts of this app that have expired or expire soon.
@@ -267,6 +270,7 @@ impl Acswi {
             .iter()
             .map(|(name, p)| ProfileView {
                 name: name.clone(),
+                normal_folder: def.strategy == Strategy::UserDataDir && p.folder.is_none(),
                 active: false,
                 identity: p.identity.clone().or_else(|| p.account.clone()),
                 saved: true,
@@ -290,6 +294,7 @@ impl Acswi {
                         if bound.is_none() {
                             profiles.push(ProfileView {
                                 name: acc.account.clone(),
+                                normal_folder: false,
                                 active: false,
                                 identity: Some(acc.account.clone()),
                                 saved: false,
@@ -320,7 +325,12 @@ impl Acswi {
                 pv.expiry = expiry::combine(spec, stored, idle_since);
             }
         }
-        let running = process::find(&def.processes);
+        let running = if def.strategy == Strategy::UserDataDir {
+            self.running(def).unwrap_or_else(|e| {
+                warning = Some(e.message);
+                Vec::new()
+            })
+        } else { process::find(&def.processes) };
         let unsaved = def.strategy == Strategy::Swap
             && installed
             && active.is_none()
@@ -374,9 +384,11 @@ impl Acswi {
             active: view.active,
             live_identity: live,
             expected_identity: expected,
-            signed_in,
+            signed_in: (def.strategy != Strategy::UserDataDir).then_some(signed_in),
             in_sync,
-            running: process::find(&def.processes),
+            running: if def.strategy == Strategy::UserDataDir {
+                self.running(def)?
+            } else { process::find(&def.processes) },
         })
     }
 
@@ -407,6 +419,10 @@ impl Acswi {
         let report = match def.strategy {
             Strategy::Native => self.switch_native(&def, profile)?,
             Strategy::Swap => self.switch_swap(&def, profile, opts)?,
+            Strategy::UserDataDir => {
+                let mut state = self.state()?;
+                self.open_folder(&def, profile, opts, &mut state)?
+            }
             Strategy::Env => self.switch_env(&def, profile)?,
         };
         if report.changed {
@@ -494,8 +510,65 @@ impl Acswi {
         .with(serde_json::json!({ "profiles": names }))
     }
 
+    fn folder_path(&self, def: &AppDef, key: u64) -> std::path::PathBuf {
+        self.paths.app_profiles_dir(&def.id).join(format!("{key:016x}"))
+    }
+
+    fn desktop_dirs(&self, def: &AppDef) -> Result<Vec<String>> {
+        let state = self.state()?;
+        Ok(state.app(&def.id).into_iter().flat_map(|a| a.profiles.values())
+            .filter_map(|p| p.folder).map(|key| self.folder_path(def, key).to_string_lossy().into_owned()).collect())
+    }
+
+    fn open_folder(&self, def: &AppDef, profile: &str, opts: &SwitchOptions, state: &mut State) -> Result<SwitchReport> {
+        let app = state.app_mut(&def.id);
+        let target = app.profiles.get_mut(profile).ok_or_else(|| self.unknown_profile(def, profile))?;
+        let mut cmd = vec![def.detect.iter().find(|d| crate::paths::which(d).is_some())
+            .ok_or_else(|| Error::new(Code::NotInstalled, format!("Cannot find {}", def.name)))?.clone()];
+        let mut created = None;
+        if let Some(key) = target.folder {
+            let path = self.folder_path(def, key);
+            if !path.is_absolute() {
+                bail!(Io, "Set ACSWI_HOME to an absolute path before adding folders.");
+            }
+            if target.used.is_none() {
+                let parent = self.paths.app_profiles_dir(&def.id);
+                fs::create_dir_all(&parent).map_err(|e| Error::io(parent.display(), e))?;
+                fs::create_dir(&path).map_err(|e| Error::io(path.display(), e))?;
+                created = Some(path.clone());
+            } else if !path.is_dir() {
+                bail!(Io, "The profile folder is missing. Restore it before switching.");
+            }
+            cmd.push(format!("--user-data-dir={}", path.display()));
+        }
+        // Launching is the switch itself. A future ordinary launch always uses the default.
+        let closed = self.ensure_closed(def, opts).and_then(|closed| process::launch(&cmd).map(|_| closed))
+            .inspect_err(|_| {
+                if let Some(path) = created {
+                    let _ = fs::remove_dir(path);
+                }
+            })?;
+        target.used = Some(Utc::now());
+        let from = app.active.replace(profile.into());
+        self.save_state(state)?;
+        Ok(SwitchReport {
+            app: def.id.clone(), from, to: profile.into(), identity: None,
+            closed: closed.processes > 0, forced: closed.forced, background: closed.background,
+            relaunched: true, changed: true,
+        })
+    }
+
+    /// The processes a switch would ask to close.
+    pub fn running(&self, def: &AppDef) -> Result<Vec<Proc>> {
+        if def.strategy == Strategy::UserDataDir {
+            process::desktop_running(&def.processes, &self.desktop_dirs(def)?)
+        } else {
+            Ok(process::running(&def.processes))
+        }
+    }
+
     fn ensure_closed(&self, def: &AppDef, opts: &SwitchOptions) -> Result<process::Closed> {
-        let running = process::running(&def.processes);
+        let running = self.running(def)?;
         if running.is_empty() {
             return Ok(process::Closed::default());
         }
@@ -511,7 +584,8 @@ impl Acswi {
             };
             return Err(Error::new(Code::AppRunning, message).with(serde_json::to_value(&running).unwrap()));
         }
-        process::close(&def.processes, CLOSE_GRACE).map_err(|e| Error { message: format!("{}: {}", def.name, e.message), ..e })
+        let dirs = (def.strategy == Strategy::UserDataDir).then(|| self.desktop_dirs(def)).transpose()?;
+        process::close_scoped(&def.processes, CLOSE_GRACE, dirs.as_deref()).map_err(|e| Error { message: format!("{}: {}", def.name, e.message), ..e })
     }
 
     fn switch_swap(&self, def: &AppDef, profile: &str, opts: &SwitchOptions) -> Result<SwitchReport> {
@@ -858,7 +932,7 @@ impl Acswi {
                 p.identity = Some(active.account);
                 self.save_state(&state)?;
             }
-            Strategy::Env => bail!(Unsupported, "{} uses one folder per profile; use `acswi add`", def.name),
+            Strategy::UserDataDir | Strategy::Env => bail!(Unsupported, "{} uses one folder per profile; use `acswi add`", def.name),
             Strategy::Swap => {
                 if !self.has_live_state(&def)? {
                     bail!(UnknownProfile, "{} is not signed in, so there is nothing to save", def.name);
@@ -974,6 +1048,17 @@ impl Acswi {
                 self.save_state(&state)?;
                 Ok(AddStep::RunLogin { command: def.login.clone(), env: login_env(&def, vec![]) })
             }
+            Strategy::UserDataDir => {
+                let mut p = Profile::new();
+                if app_state.profiles.values().any(|p| p.folder.is_none()) {
+                    let mut bytes = [0; 8];
+                    getrandom::getrandom(&mut bytes).map_err(|e| Error::new(Code::Crypto, e.to_string()))?;
+                    p.folder = Some(u64::from_le_bytes(bytes));
+                }
+                app_state.profiles.insert(profile.into(), p);
+                self.open_folder(&def, profile, opts, &mut state)?;
+                Ok(AddStep::Done { profile: profile.into() })
+            }
             Strategy::Env => {
                 let spec = def.env.as_ref().unwrap();
                 let dir = self.paths.profile_dir(&def.id, profile);
@@ -1045,6 +1130,7 @@ impl Acswi {
                 app_state.pending = None;
                 self.save_state(&state)?;
             }
+            Strategy::UserDataDir => bail!(Unsupported, "Folder profiles do not need a finish step."),
             Strategy::Env => {
                 let app_state = state.app_mut(&def.id);
                 app_state.profiles.insert(profile.clone(), Profile::new());
@@ -1150,6 +1236,9 @@ impl Acswi {
         if app_state.active.as_deref() == Some(old) {
             app_state.active = Some(new.into());
         }
+        if def.strategy == Strategy::UserDataDir {
+            return self.save_state(&state);
+        }
         let (vo, vn) = (self.paths.vault_blob(&def.id, old), self.paths.vault_blob(&def.id, new));
         if vo.exists() {
             fs::rename(&vo, &vn).map_err(|e| Error::io(vo.display(), e))?;
@@ -1174,11 +1263,15 @@ impl Acswi {
         if def.strategy != Strategy::Native && app_state.active.as_deref() == Some(profile) {
             bail!(Unsupported, "{profile:?} is in use. Switch to another profile first.");
         }
-        app_state.profiles.remove(profile);
+        let removed = app_state.profiles.remove(profile).unwrap();
         self.save_state(&state)?;
-        let _ = fs::remove_file(self.paths.vault_blob(&def.id, profile));
-        let dir = self.paths.profile_dir(&def.id, profile);
-        if dir.exists() {
+        let dir = if def.strategy == Strategy::UserDataDir {
+            removed.folder.map(|key| self.folder_path(&def, key))
+        } else {
+            let _ = fs::remove_file(self.paths.vault_blob(&def.id, profile));
+            Some(self.paths.profile_dir(&def.id, profile))
+        };
+        if let Some(dir) = dir.filter(|d| d.exists()) {
             fs::remove_dir_all(&dir).map_err(|e| Error::io(dir.display(), e))?;
         }
         self.audit(actor, serde_json::json!({ "action": "remove", "app": def.id, "profile": profile }));

@@ -8,5 +8,5 @@
 - Fixed `--close` for apps that keep running without a window and restart their helpers.
 - Codex now checks the email and workspace when available so an outside sign-in doesn't overwrite another saved account. Desktop web data can remain after a switch.
 - Cursor, Discord and GitHub Desktop check the email, user ID or GitHub username before saving. If the account is unclear, saving and switching stop to protect the previous copy.
-- Claude Desktop remains unsupported. Asking for `claude-desktop` now explains why switching Claude Code leaves Desktop unchanged.
+- Added `claude-desktop` on Windows and Linux. The first profile uses the normal folder in place. Sign in once per extra folder. Settings and local history stay separate.
 - Updated the Rust `cookie` dependency to 0.18.3.

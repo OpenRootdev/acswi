@@ -7,7 +7,7 @@ menu opens the folder); a file with the same `id` as a built-in one replaces it.
 ```toml
 id = "slack"
 name = "Slack"
-strategy = "swap"                       # swap | native | env
+strategy = "swap"                       # swap | native | env | user_data_dir
 detect = ['%LOCALAPPDATA%\slack\slack.exe']
 processes = ["slack.exe"]                # closed before swapping, with everything they started;
                                          # a path pattern like '*\WindowsApps\Vendor.App_*'
@@ -90,6 +90,19 @@ acswi reads only that date from the file, never a token. For the active account 
 for the others it uses the date recorded when it last saved them. With both, the earlier one wins.
 
 ## Other strategies
+
+For Electron apps that accept `--user-data-dir=<folder>`, list launchers in
+preference order. Use specific Desktop executable paths if a CLI shares the name.
+
+```toml
+strategy = "user_data_dir"
+detect = ["example-desktop"]
+processes = ["example-desktop"]
+```
+
+The first profile launches without a flag. Each extra one gets a stable folder
+under acswi's profiles directory. Only matching main processes using the default
+or a registered folder are closed. See [Claude Desktop](../defs/claude-desktop.toml).
 
 ```toml
 strategy = "native"         # the app keeps several accounts itself

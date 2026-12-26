@@ -143,17 +143,17 @@ function expiryTitle(app, e) {
 }
 
 function renderProfile(app, p) {
-  const sub = p.identity && p.identity !== p.name ? p.identity : null;
+  const sub = p.normal_folder ? "Normal folder" : p.identity && p.identity !== p.name ? p.identity : null;
   const exp = expiryText(p.expiry);
   const row = el("div", {
     class: "row" + (p.active ? " active" : ""),
     role: "button",
     tabindex: 0,
     "aria-current": p.active ? "true" : false,
-    title: p.active ? `${app.name} is using ${p.name}` : `Switch ${app.name} to ${p.name}`,
+    title: app.strategy === "user_data_dir" ? `Open ${app.name} with ${p.name}` : p.active ? `${app.name} is using ${p.name}` : `Switch ${app.name} to ${p.name}`,
     onclick: (ev) => {
       if (ev.target.closest("button.icon")) return;
-      if (!p.active) switchTo(app, p.name, row);
+      if (!p.active || app.strategy === "user_data_dir") switchTo(app, p.name, row);
     },
     onkeydown: activateOnKey,
   },
@@ -163,7 +163,7 @@ function renderProfile(app, p) {
       sub ? el("div", { class: "id" }, sub) : null,
       exp ? el("div", { class: "exp " + p.expiry.level, title: expiryTitle(app, p.expiry) }, exp) : null,
     ),
-    p.active ? el("span", { class: "state" }, "Active") : el("button", { class: "use", tabindex: -1 }, "Use"),
+    p.active ? el("span", { class: "state" }, app.strategy === "user_data_dir" ? "Selected" : "Active") : el("button", { class: "use", tabindex: -1 }, "Use"),
   );
   const more = el("button", {
     class: "icon",
@@ -248,7 +248,11 @@ async function saveCurrent(app) {
 }
 
 async function addAccount(app, preset, close = false) {
-  const how = app.strategy === "swap"
+  const how = app.strategy === "user_data_dir"
+    ? app.profiles.some((p) => p.normal_folder)
+      ? "Use the new window to sign in. This account has separate settings and local history."
+      : "Name the account in the normal app folder. It stays in place."
+    : app.strategy === "swap"
     ? `acswi signs ${app.name} out (your current account stays saved) so you can sign in to another one.`
     : `${app.name} will ask you to sign in. Your other accounts stay signed in.`;
   const name = preset || await ask({
@@ -315,7 +319,11 @@ async function renameProfile(app, p) {
 async function removeProfile(app, p) {
   const ok = await ask({
     title: `Remove ${p.name}?`,
-    text: app.strategy === "native"
+    text: app.strategy === "user_data_dir"
+      ? p.normal_folder
+        ? "Only the profile name is removed. The normal app folder stays in place."
+        : "This deletes the account folder, including its settings and local history."
+      : app.strategy === "native"
       ? `acswi forgets the name “${p.name}”. ${app.name} itself stays signed in to ${p.identity || p.name}.`
       : `The saved sign-in for ${p.name} is deleted. To use it again you will have to sign in again.`,
     ok: "Remove",

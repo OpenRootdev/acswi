@@ -140,23 +140,71 @@ fn describe(p: &Proc) -> String {
 }
 
 /// What is still running of `set`, plus anything matching `specs` that started since.
-fn remaining(specs: &[String], set: &[Proc]) -> Vec<Proc> {
+fn remaining(specs: &[String], set: &[Proc], dirs: Option<&[String]>) -> Result<Vec<Proc>> {
     let now = sys::snapshot();
+    if let Some(dirs) = dirs {
+        return desktop_processes(&now, specs, dirs, sys::arguments);
+    }
     let mut out = tree(&now, specs);
     for p in now.iter().filter(|p| set.iter().any(|s| s.pid == p.pid && s.started == p.started)) {
         if !out.iter().any(|o| o.pid == p.pid) {
             out.push(p.clone());
         }
     }
-    out
+    Ok(out)
+}
+
+// Only the browser process owns the session. Never follow descendants here:
+// an app can start terminals, agents and entirely independent app instances.
+fn desktop_processes(all: &[Proc], specs: &[String], dirs: &[String], arguments: impl Fn(&Proc) -> Option<Vec<String>>) -> Result<Vec<Proc>> {
+    let mut owned = Vec::new();
+    for p in matching(all, specs) {
+        // A wildcard for a version must never span directories into bundled CLI tools.
+        if !specs.iter().any(|spec| matches(spec, &p) && (!spec.contains(['/', '\\'])
+            || expand(spec).components().count() == std::path::Path::new(&p.path).components().count())) {
+            continue;
+        }
+        let args = arguments(&p).filter(|_| p.started != 0).ok_or_else(||
+            Error::new(Code::Busy, "Cannot verify the app's data folder. Quit it manually and retry."))?;
+        let mut dir = None;
+        let mut skip = false;
+        for arg in &args {
+            let lower = arg.to_ascii_lowercase();
+            if lower.starts_with("--type=") {
+                skip = true;
+            }
+            if lower.starts_with("--user-data-dir") || lower.starts_with("-user-data-dir") || lower.starts_with("/user-data-dir") {
+                if dir.is_some() {
+                    skip = true;
+                }
+                // Unknown, split or duplicate switches cannot establish ownership.
+                dir = Some(arg.strip_prefix("--user-data-dir=").unwrap_or(""));
+            }
+        }
+        if !skip && dir.is_none_or(|d| dirs.iter().any(|known| known == d)) {
+            owned.push(p);
+        }
+    }
+    Ok(owned)
+}
+
+pub(crate) fn desktop_running(specs: &[String], dirs: &[String]) -> Result<Vec<Proc>> {
+    desktop_processes(&sys::snapshot(), specs, dirs, sys::arguments)
 }
 
 /// Asks the app to close (like clicking X on each of its windows, or SIGTERM), waits, then
 /// ends whatever is left of it, starting with the processes that started the rest so a
 /// supervisor can't start its children again.
 pub fn close(specs: &[String], grace: Duration) -> Result<Closed> {
+    close_scoped(specs, grace, None)
+}
+
+pub(crate) fn close_scoped(specs: &[String], grace: Duration, dirs: Option<&[String]>) -> Result<Closed> {
     let all = sys::snapshot();
-    let set = tree(&all, specs);
+    let set = match dirs {
+        Some(dirs) => desktop_processes(&all, specs, dirs, sys::arguments)?,
+        None => tree(&all, specs),
+    };
     if set.is_empty() {
         return Ok(Closed::default());
     }
@@ -174,24 +222,24 @@ pub fn close(specs: &[String], grace: Duration) -> Result<Closed> {
         .with(serde_json::to_value(&set).unwrap()));
     }
     let background = !set.iter().any(|p| p.window);
-    sys::ask_to_close(&set.iter().map(|p| p.pid).collect::<Vec<_>>());
+    sys::ask_to_close(&set, dirs.is_some());
     let deadline = Instant::now() + grace;
     while Instant::now() < deadline {
-        if remaining(specs, &set).is_empty() {
+        if remaining(specs, &set, dirs)?.is_empty() {
             return Ok(Closed { processes: set.len(), forced: 0, background });
         }
         std::thread::sleep(Duration::from_millis(150));
     }
-    let survivors = remaining(specs, &set);
+    let survivors = remaining(specs, &set, dirs)?;
     let mut failed: Vec<(u32, String)> = Vec::new();
     for p in &survivors {
-        if let Err(why) = sys::kill(p.pid) {
+        if let Err(why) = sys::kill(p.pid, dirs.map(|_| p.started)) {
             failed.push((p.pid, why));
         }
     }
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
-        let still = remaining(specs, &survivors);
+        let still = remaining(specs, &survivors, dirs)?;
         if still.is_empty() {
             // Give the OS a moment to release file handles.
             std::thread::sleep(Duration::from_millis(300));
@@ -313,6 +361,49 @@ mod sys {
         out
     }
 
+    pub fn arguments(p: &Proc) -> Option<Vec<String>> {
+        use windows_sys::Wdk::System::Threading::{NtQueryInformationProcess, ProcessCommandLineInformation};
+        use windows_sys::Win32::Foundation::{LocalFree, UNICODE_STRING};
+        use windows_sys::Win32::UI::Shell::CommandLineToArgvW;
+
+        // Query only matching images. Never store command lines in Proc or error details.
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, p.pid);
+            if h.is_null() {
+                return None;
+            }
+            let mut buf = vec![0usize; 65536 / size_of::<usize>() + 8];
+            let mut len = 0;
+            let status = NtQueryInformationProcess(h, ProcessCommandLineInformation, buf.as_mut_ptr().cast(),
+                size_of_val(buf.as_slice()) as u32, &mut len);
+            CloseHandle(h);
+            if status < 0 || len < size_of::<UNICODE_STRING>() as u32 || len as usize > size_of_val(buf.as_slice()) {
+                return None;
+            }
+            let line = &*buf.as_ptr().cast::<UNICODE_STRING>();
+            let offset = (line.Buffer as usize).checked_sub(buf.as_ptr() as usize)?;
+            if line.Length == 0 || !offset.is_multiple_of(2) || offset.checked_add(line.Length as usize)? > len as usize {
+                return None;
+            }
+            let mut wide = std::slice::from_raw_parts(line.Buffer, line.Length as usize / 2).to_vec();
+            wide.push(0);
+            let mut count = 0;
+            let argv = CommandLineToArgvW(wide.as_ptr(), &mut count);
+            if argv.is_null() {
+                return None;
+            }
+            let mut args = Vec::new();
+            for index in 1..count {
+                let arg = *argv.add(index as usize);
+                let mut n = 0;
+                while *arg.add(n) != 0 { n += 1; }
+                args.push(String::from_utf16_lossy(std::slice::from_raw_parts(arg, n)));
+            }
+            LocalFree(argv.cast());
+            (count > 0).then_some(args)
+        }
+    }
+
     fn filetime(ft: FILETIME) -> u64 {
         ((ft.dwHighDateTime as u64) << 32) | ft.dwLowDateTime as u64
     }
@@ -358,25 +449,25 @@ mod sys {
     }
 
     unsafe extern "system" fn post_close(hwnd: HWND, lparam: LPARAM) -> i32 {
-        let pids = &*(lparam as *const Vec<u32>);
+        let (set, scoped) = &*(lparam as *const (&[Proc], bool));
         let mut pid = 0u32;
         GetWindowThreadProcessId(hwnd, &mut pid);
         // Hidden windows too: a tray app's main window is hidden while it runs in the background.
-        if pids.contains(&pid) {
+        if set.iter().any(|p| p.pid == pid && (!scoped || image_info(pid).1 == p.started)) {
             PostMessageW(hwnd, WM_CLOSE, 0, 0);
         }
         1
     }
 
     /// Sends WM_CLOSE to the processes' top-level windows.
-    pub fn ask_to_close(pids: &[u32]) {
-        let pids = pids.to_vec();
+    pub fn ask_to_close(set: &[Proc], scoped: bool) {
+        let context = (set, scoped);
         unsafe {
-            EnumWindows(Some(post_close), &pids as *const Vec<u32> as LPARAM);
+            EnumWindows(Some(post_close), &context as *const (&[Proc], bool) as LPARAM);
         }
     }
 
-    pub fn kill(pid: u32) -> Result<(), String> {
+    pub fn kill(pid: u32, expected: Option<u64>) -> Result<(), String> {
         fn reason(code: u32) -> String {
             match code {
                 5 => "access denied (it may run as administrator or as a service)".into(),
@@ -384,13 +475,21 @@ mod sys {
             }
         }
         unsafe {
-            let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            let access = if expected.is_some() { PROCESS_QUERY_LIMITED_INFORMATION } else { 0 };
+            let h = OpenProcess(PROCESS_TERMINATE | access, 0, pid);
             if h.is_null() {
                 // 87: no such process any more.
                 return match GetLastError() {
                     87 => Ok(()),
                     n => Err(reason(n)),
                 };
+            }
+            if let Some(started) = expected {
+                let [mut c, mut e, mut k, mut u]: [FILETIME; 4] = std::mem::zeroed();
+                if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) == 0 || filetime(c) != started {
+                    CloseHandle(h);
+                    return Err("process changed".into());
+                }
             }
             let ok = TerminateProcess(h, 1);
             let err = GetLastError();
@@ -476,14 +575,32 @@ mod sys {
             .collect()
     }
 
+    #[cfg(target_os = "linux")]
+    pub fn arguments(p: &Proc) -> Option<Vec<String>> {
+        let bytes = std::fs::read(format!("/proc/{}/cmdline", p.pid)).ok()?;
+        if bytes.is_empty() { return None; }
+        Some(bytes.split(|&b| b == 0).skip(1).map(|a| String::from_utf8_lossy(a).into_owned()).collect())
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    pub fn arguments(_: &Proc) -> Option<Vec<String>> { None }
+
     /// SIGTERM, which GUI toolkits and CLIs treat as a polite request to quit.
-    pub fn ask_to_close(pids: &[u32]) {
-        for &pid in pids {
+    pub fn ask_to_close(set: &[Proc], scoped: bool) {
+        let now = scoped.then(snapshot);
+        for p in set {
+            let pid = p.pid;
+            if now.as_ref().is_some_and(|all| !all.iter().any(|q| q.pid == pid && q.started == p.started)) {
+                continue;
+            }
             unsafe { libc::kill(pid as libc::pid_t, libc::SIGTERM) };
         }
     }
 
-    pub fn kill(pid: u32) -> Result<(), String> {
+    pub fn kill(pid: u32, expected: Option<u64>) -> Result<(), String> {
+        if expected.is_some_and(|start| !snapshot().iter().any(|p| p.pid == pid && p.started == start)) {
+            return Err("process changed".into());
+        }
         if unsafe { libc::kill(pid as libc::pid_t, libc::SIGKILL) } == 0 {
             return Ok(());
         }
@@ -549,6 +666,36 @@ mod tests {
         let set = tree(&all, &["Codex.exe".into()]);
         assert_eq!(host_of(&all, 31, &set).map(|p| p.pid), Some(10));
         assert!(host_of(&all, 31, &tree(&all, &["Other.exe".into()])).is_none());
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn only_desktop_main_processes_using_known_folders_are_closed() {
+        let defs = crate::def::Defs::load(std::path::Path::new("does-not-exist"));
+        let def = defs.get("Claude Desktop").unwrap();
+        assert_ne!(def.id, defs.get("claude").unwrap().id);
+        let mut all: Vec<_> = (10..=16).map(|id| {
+            let mut p = proc(id, if id == 10 { 1 } else { 10 }, if cfg!(windows) { "claude.exe" } else { "claude-desktop" }, id as u64);
+            p.path = crate::paths::expand(if cfg!(windows) {
+                if id == 10 { "%ProgramFiles%/WindowsApps/Claude_1.2_x64__pzs8sxrjxfjjc/app/Claude.exe" }
+                else { "%LOCALAPPDATA%/AnthropicClaude/app-1.2/claude.exe" }
+            } else { "/usr/bin/claude-desktop" }).to_string_lossy().into_owned();
+            p
+        }).collect();
+        all[1].path = crate::paths::expand("~/.local/bin/claude.exe").to_string_lossy().into_owned();
+        if cfg!(target_os = "linux") { all[1].name = "claude".into(); }
+        let dirs = ["our folder".to_string()];
+        let set = super::desktop_processes(&all, &def.processes, &dirs, |p| Some(match p.pid {
+            10 => vec![],
+            12 => vec!["--user-data-dir=acorch".into()],
+            13 => vec!["--user-data-dir=our folder".into()],
+            14 => vec!["--user-data-dir".into(), "acorch".into()],
+            15 => vec!["--type=renderer".into()],
+            16 => vec!["--user-data-dir=our folder".into(), "--user-data-dir=other".into()],
+            _ => panic!("must never inspect Claude Code"),
+        })).unwrap();
+        assert_eq!(set.iter().map(|p| p.pid).collect::<Vec<_>>(), [10, 13]);
+        assert!(super::desktop_processes(&all, &def.processes, &dirs, |_| None).is_err());
     }
 
     #[test]

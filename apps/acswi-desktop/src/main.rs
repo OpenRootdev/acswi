@@ -116,6 +116,8 @@ fn add_begin(handle: AppHandle, app: String, profile: String, close: bool) -> Re
                 }
             }
         });
+    } else if matches!(step, AddStep::Done { .. }) {
+        refresh_tray(handle);
     }
     Ok(step)
 }
@@ -247,6 +249,7 @@ fn build_menu(handle: &AppHandle, views: &[AppView]) -> tauri::Result<Menu<Wry>>
             let label = match p.expiry.as_ref().map(|e| e.level) {
                 Some(acswi_core::Level::Expired) => format!("{} (expired)", p.name),
                 Some(acswi_core::Level::Soon) => format!("{} (expires soon)", p.name),
+                _ if p.normal_folder => format!("{} (normal folder)", p.name),
                 _ => p.name.clone(),
             };
             sub.append(&CheckMenuItem::with_id(handle, id, label, true, p.active, None::<&str>)?)?;

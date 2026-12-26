@@ -19,6 +19,8 @@ pub enum Strategy {
     Native,
     /// One config folder per profile, selected by a user environment variable.
     Env,
+    /// Launch with Chromium’s per-profile data directory switch.
+    UserDataDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -250,6 +252,9 @@ impl AppDef {
             Strategy::Native if self.native.as_ref().is_some_and(|n| n.list.is_empty() && n.list_file.is_none()) => {
                 fail("[native] needs `list` or `list_file`".into())
             }
+            Strategy::UserDataDir if self.detect.is_empty() || self.processes.is_empty() => {
+                fail("user_data_dir needs executable candidates in detect and process patterns in processes".into())
+            }
             Strategy::Env if self.env.is_none() => fail("env strategy needs an [env] table".into()),
             _ => Ok(()),
         }?;
@@ -284,6 +289,7 @@ impl AppDef {
 const BUILTIN: &[(&str, &str)] = &[
     ("gh", include_str!("../../../defs/gh.toml")),
     ("az", include_str!("../../../defs/az.toml")),
+    ("claude-desktop", include_str!("../../../defs/claude-desktop.toml")),
     ("claude", include_str!("../../../defs/claude.toml")),
     ("codex", include_str!("../../../defs/codex.toml")),
     ("github-desktop", include_str!("../../../defs/github-desktop.toml")),
@@ -341,12 +347,7 @@ impl Defs {
             .values()
             .find(|d| d.id.eq_ignore_ascii_case(&lower) || d.name.eq_ignore_ascii_case(id))
             .ok_or_else(|| {
-                let message = match lower.as_str() {
-                    "claude-desktop" | "claude desktop" => String::from(
-                        "Claude Desktop switching is unavailable. Change accounts in Claude Desktop. `claude` switches only the standalone Claude Code CLI.",
-                    ),
-                    _ => format!("No app called {id:?}. Run `acswi apps` to see the list."),
-                };
+                let message = format!("No app called {id:?}. Run `acswi apps` to see the list.");
                 Error::new(Code::UnknownApp, message)
                     .with(serde_json::json!({ "known": self.apps.keys().collect::<Vec<_>>() }))
             })
@@ -365,15 +366,6 @@ mod tests {
         assert_eq!(defs.get("GH").unwrap().id, "gh");
     }
 
-    #[test]
-    fn desktop_request_never_falls_back_to_claude_code() {
-        let defs = Defs::load(Path::new("Z:\\does-not-exist"));
-        for id in ["Claude Desktop", "claude-desktop"] {
-            let err = defs.get(id).unwrap_err();
-            assert_eq!(err.code, Code::UnknownApp);
-            assert!(err.message.contains("standalone Claude Code CLI"));
-        }
-    }
 
     #[test]
     fn os_table_replaces_fields() {

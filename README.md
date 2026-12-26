@@ -19,7 +19,7 @@
 
 <p align="center">
   <sub>Works with</sub><br>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/OpenRootdev/acswi/raw/assets/brands/github-dark.svg"><img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/github.svg" height="16" alt=""></picture>&nbsp;GitHub CLI &amp; Desktop &nbsp;·&nbsp; <img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/claude.svg" height="16" alt="">&nbsp;Claude Code &nbsp;·&nbsp; <picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/OpenRootdev/acswi/raw/assets/brands/openai-dark.svg"><img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/openai.svg" height="16" alt=""></picture>&nbsp;Codex &nbsp;·&nbsp; <img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/discord.svg" height="16" alt="">&nbsp;Discord
+  <picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/OpenRootdev/acswi/raw/assets/brands/github-dark.svg"><img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/github.svg" height="16" alt=""></picture>&nbsp;GitHub CLI &amp; Desktop &nbsp;·&nbsp; <img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/claude.svg" height="16" alt="">&nbsp;Claude Code &amp; Desktop &nbsp;·&nbsp; <picture><source media="(prefers-color-scheme: dark)" srcset="https://github.com/OpenRootdev/acswi/raw/assets/brands/openai-dark.svg"><img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/openai.svg" height="16" alt=""></picture>&nbsp;Codex &nbsp;·&nbsp; <img src="https://github.com/OpenRootdev/acswi/raw/assets/brands/discord.svg" height="16" alt="">&nbsp;Discord
 </p>
 
 <p align="center">
@@ -30,7 +30,7 @@
 
 Account Switcher (<code>acswi</code>) keeps a saved sign-in for every account you use in an app. Pick one in the window, the tray or the terminal, and the app is signed in to it, with no password or browser sign-in.
 
-- Works with command-line tools and desktop apps. GitHub CLI, Azure CLI, Claude Code, Codex, Cursor, Discord and (on Windows) GitHub Desktop are built in; any other app can be added with a short file.
+- Works with command-line tools and desktop apps. GitHub CLI, Azure CLI, Claude Code, Claude Desktop, Codex, Cursor, Discord and (on Windows) GitHub Desktop are built in; any other app can be added with a short file.
 - Saved sign-ins stay on your computer, encrypted for your user: with Windows DPAPI, or with a key in your Linux keyring.
 - Scripts and AI agents can switch accounts by name, and never see a password or token.
 
@@ -38,7 +38,8 @@ Account Switcher (<code>acswi</code>) keeps a saved sign-in for every account yo
 > Early version. Switching GitHub CLI, Azure CLI, Discord and Cursor is tested on real accounts on Windows; the other built-in apps so far only in automated tests. Linux support is new: it passes the automated tests on Ubuntu and the window runs there, but no app has been switched on real Linux accounts yet.
 
 **Using Claude or Codex?** `claude` switches the standalone Claude Code CLI only.
-Claude Desktop has its own sign-in. A Codex switch can leave web data from the
+Use `acswi add claude-desktop` to name the normal Desktop folder. Each additional
+account has separate settings and local history. A Codex switch can leave web data from the
 previous account on disk. [See what each switch covers](docs/usage.md#claude-and-codex)
 and [what changed in 0.3.0](CHANGELOG.md).
 

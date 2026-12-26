@@ -6,13 +6,16 @@
 |---|---|
 | GitHub CLI (`gh`) | its own account list (`gh auth switch`) |
 | Azure CLI (`az`) | its own account list (`az account set`); profile = user |
+| Claude Desktop (`claude-desktop`) | starts the app with its normal folder or a separate folder for each additional account |
 | Claude Code (`claude`) | swaps the `claudeAiOauth` entry in `~/.claude/.credentials.json` and the `oauthAccount` entry in `~/.claude.json`; MCP server sign-ins in the same file stay put |
 | Codex (`codex`) | swaps `~/.codex/auth.json`, shared by the Codex CLI and the Codex desktop app; both are closed first |
 | GitHub Desktop (Windows only) | swaps its Credential Manager entries and its `Local Storage` folder |
 | Discord | swaps its `Local Storage` folder |
 | Cursor | swaps `User\globalStorage` (sign-in and chat history) and its session folders; settings stay shared |
 
-## A switch, step by step
+Claude Desktop closes only matching main processes that use the normal folder or a folder registered with acswi. A window started with another `--user-data-dir` stays open.
+
+## A swap, step by step
 
 1. acswi takes a lock, so the CLI, the app and agents never switch at the same time.
 2. If the app is running it is asked to close (a normal window close on Windows, `SIGTERM` on
@@ -59,8 +62,7 @@
 | Store (MSIX) apps | apps under `%LOCALAPPDATA%\Packages` | possible with a definition, not tested |
 | Apps open while switching | any | acswi always closes them first; a running app would overwrite the swap |
 
-Claude desktop app sessions sign in through the desktop app, not `~/.claude/.credentials.json`,
-so switching Claude Code does not affect them.
+Claude Desktop and Claude Code have independent profiles.
 
 Azure CLI: `az login`'s interactive tenant picker crashes when a tenant needs MFA
 ([Azure/azure-cli#33555](https://github.com/Azure/azure-cli/issues/33555)). acswi turns the picker
