@@ -271,7 +271,16 @@ fn run(ctx: &Ctx, cmd: Option<Cmd>, shortcut_close: bool) -> Result<(), Error> {
         Some(Cmd::Remove { app, profile, yes }) => {
             if !yes {
                 ctx.require_human("Removing a profile without --yes")?;
-                if !confirm(&format!("Delete the saved {app} profile {profile:?}? Its sign-in cannot be recovered. [y/N] ")) {
+                let effect = if ctx.acswi.def(&app)?.strategy == Strategy::UserDataDir {
+                    if ctx.acswi.overview(Some(&app))?.iter().any(|a| a.profiles.iter().any(|p| p.name == profile && p.normal_folder)) {
+                        "The normal folder stays in place."
+                    } else {
+                        "This deletes the folder, including its settings and local history."
+                    }
+                } else {
+                    "Its sign-in cannot be recovered."
+                };
+                if !confirm(&format!("Remove the saved {app} profile {profile:?}? {effect} [y/N] ")) {
                     println!("Nothing was deleted.");
                     return Ok(());
                 }
@@ -345,6 +354,7 @@ fn print_app(v: &AppView, first: Option<usize>) {
         let num = first.map(|f| format!("{DIM}{:>2}{DIM:#} ", f + i)).unwrap_or_default();
         let mark = if p.active { format!("{GREEN}●{GREEN:#}") } else { " ".into() };
         let ident = match &p.identity {
+            _ if p.normal_folder => "normal folder",
             Some(i) if i != &p.name => i.as_str(),
             _ => "",
         };
@@ -434,7 +444,11 @@ fn status(ctx: &Ctx, app: Option<&str>) -> Result<(), Error> {
     }
     ctx.emit(out, |rows| {
         for s in rows {
-            let who = s.live_identity.as_deref().unwrap_or(if s.signed_in { "signed in" } else { "signed out" });
+            let who = s.live_identity.as_deref().unwrap_or(match s.signed_in {
+                Some(true) => "signed in",
+                Some(false) => "signed out",
+                None => "sign-in unverified",
+            });
             let prof = s.active.as_deref().map(|a| format!("  {DIM}profile{DIM:#} {a}")).unwrap_or_default();
             let warn = if s.in_sync {
                 String::new()
@@ -589,7 +603,7 @@ fn apps(ctx: &Ctx) -> Result<(), Error> {
             let how = match r.strategy {
                 Strategy::Native => "uses the app's own account list",
                 Strategy::Swap => "swaps saved sign-ins",
-                Strategy::Env => "one folder per account",
+                Strategy::UserDataDir | Strategy::Env => "one folder per account",
             };
             let inst = if r.installed { String::new() } else { format!("  {YELLOW}not installed{YELLOW:#}") };
             println!("{BOLD}{:<16}{BOLD:#} {:<16} {DIM}{how} · {}{DIM:#}{inst}", r.id, r.name, r.source);
@@ -676,7 +690,7 @@ fn confirm_close(name: &str, e: &Error, then: &str) -> bool {
 /// With --close given up front, say before acswi ends an app that runs in the background.
 fn warn_if_background(ctx: &Ctx, app: &str) {
     let Ok(def) = ctx.acswi.def(app) else { return };
-    let procs = acswi_core::process::running(&def.processes);
+    let Ok(procs) = ctx.acswi.running(def) else { return };
     if !ctx.json && !procs.is_empty() && !procs.iter().any(|p| p.window) {
         eprintln!(
             "{YELLOW}!{YELLOW:#} {} is running in the background ({} processes); closing it stops what it is doing there.",
@@ -687,6 +701,9 @@ fn warn_if_background(ctx: &Ctx, app: &str) {
 }
 
 fn use_profile(ctx: &Ctx, app: &str, profile: &str, close: bool, relaunch: bool, force: bool) -> Result<(), Error> {
+    if !relaunch && ctx.acswi.def(app)?.strategy == Strategy::UserDataDir {
+        return Err(Error::new(Code::Unsupported, "Opening the profile is the switch. Omit --no-relaunch."));
+    }
     let mut close = close;
     if close {
         warn_if_background(ctx, app);
@@ -790,6 +807,9 @@ fn add(
     }
     ctx.require_human("Signing in a new account")?;
     let def = ctx.acswi.def(app)?.clone();
+    if def.strategy == Strategy::UserDataDir {
+        println!("Name the normal folder first. Each extra profile opens a separate folder. Sign in there if needed.");
+    }
     // Save the account that is signed in now before asking about the new one, so the two
     // questions come in the order they happen.
     if ctx.acswi.overview(Some(app))?.first().is_some_and(|v| v.unsaved) {
@@ -801,7 +821,7 @@ fn add(
         Some(p) => p,
         None => {
             asked = loop {
-                let name = ask(&format!("Name for the new {} account you'll sign in (e.g. work): ", def.name));
+                let name = ask(&format!("Name for the {} profile (e.g. work): ", def.name));
                 if acswi_core::paths::valid_name(&name) {
                     break name;
                 }
@@ -986,8 +1006,7 @@ fn doctor(ctx: &Ctx) -> Result<(), Error> {
             .or(v.pending_add.as_ref().map(|p| format!("unfinished add of {p:?}")))
             .unwrap_or_else(|| format!("{} account(s)", v.profiles.len()));
         if v.running {
-            // What switching would close: the app's processes and everything they started.
-            let procs = ctx.acswi.def(&v.id).map(|d| acswi_core::process::running(&d.processes)).unwrap_or_default();
+            let procs = ctx.acswi.def(&v.id).and_then(|d| ctx.acswi.running(d)).unwrap_or_default();
             let mut names: Vec<&str> = procs.iter().map(|p| p.name.as_str()).collect();
             names.sort_unstable();
             names.dedup();

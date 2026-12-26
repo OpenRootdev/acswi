@@ -1,0 +1,13 @@
+id = "claude-desktop"
+name = "Claude Desktop"
+strategy = "user_data_dir"
+platforms = ["windows", "linux"]
+# First available launcher. The Store alias survives updates.
+detect = ['%LOCALAPPDATA%\Microsoft\WindowsApps\claude-desktop.exe', '%LOCALAPPDATA%\AnthropicClaude\claude.exe']
+# Only Desktop installation paths. Claude Code also uses claude.exe.
+processes = ['%ProgramFiles%\WindowsApps\Claude_*__pzs8sxrjxfjjc\app\Claude.exe', '%LOCALAPPDATA%\AnthropicClaude\claude.exe', '%LOCALAPPDATA%\AnthropicClaude\app-*\claude.exe']
+notes = "The first profile uses the normal folder. Each additional account has separate settings and local history."
+
+[os.linux]
+detect = ["claude-desktop"]
+processes = ["claude-desktop", "/opt/Claude/claude", "/usr/lib/claude-desktop/claude"]

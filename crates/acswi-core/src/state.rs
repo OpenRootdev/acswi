@@ -41,6 +41,9 @@ pub struct Profile {
     /// Native strategy: the app's own account label this profile points at.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account: Option<String>,
+    /// Random folder key for user_data_dir. None uses the app's normal folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder: Option<u64>,
     pub created: DateTime<Utc>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub saved: Option<DateTime<Utc>>,
@@ -56,7 +59,7 @@ pub struct Profile {
 
 impl Profile {
     pub fn new() -> Self {
-        Profile { identity: None, account: None, created: Utc::now(), saved: None, used: None, left: None, expires: None }
+        Profile { folder: None, identity: None, account: None, created: Utc::now(), saved: None, used: None, left: None, expires: None }
     }
 }
 

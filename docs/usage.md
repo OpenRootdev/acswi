@@ -50,9 +50,25 @@ undo it with `acswi add <app> --finish` or `acswi add <app> --cancel`.
 **Claude Code.** The `claude` entry switches the standalone CLI on Windows and Linux.
 It leaves Claude Desktop alone, including Code sessions started inside Desktop.
 
-**Claude Desktop.** Change accounts inside Desktop. For two email addresses,
-[Anthropic recommends signing out and signing back in](https://support.claude.com/en/articles/13189465-log-in-to-your-claude-account).
-acswi cannot switch or verify the Desktop account on Windows or Linux.
+**Claude Desktop.** On Windows (Store or classic installer) and Linux, use
+`claude-desktop` for the desktop app.
+
+```
+acswi add claude-desktop personal
+acswi add claude-desktop work
+acswi use claude-desktop personal --close
+```
+
+The first command names the normal folder in place. The second opens a fresh
+folder. Sign in there normally. Each account has separate settings and local
+history. acswi never copies the sign-in or verifies which account you choose.
+The selected profile shows which folder acswi last opened.
+
+Switching opens the selected folder even when the app is closed, so omit
+`--no-relaunch`. The Start menu opens the normal folder. Sign-in links using
+`claude://` might also open there (untested). Check the account in the window
+before working. Removing the normal profile only forgets its name. Removing
+an extra profile deletes its folder, including its local history.
 
 **Codex.** With default file storage, the CLI and Windows desktop app share
 `~/.codex/auth.json`. When available, acswi checks the email and workspace in

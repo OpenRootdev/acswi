@@ -24,7 +24,7 @@ side-by-side sessions.
 ```toml
 id       = "codex"
 name     = "Codex"
-strategy = "swap"                      # swap | native | env
+strategy = "swap"                      # swap | native | env | user_data_dir
 processes = ["codex.exe"]              # must be closed before swapping
 launch    = ""                         # relaunch after switching (GUI apps)
 login     = ["codex", "login"]         # how to sign in a new account
@@ -71,6 +71,7 @@ Strategies:
   restore the target profile → relaunch.
 - **native**: list accounts with a command, switch with a command. Accounts the tool already
   knows show up as profiles automatically; `acswi rename` gives them friendly names.
+- **user_data_dir** launches the first profile normally and passes a stable folder to Chromium for each additional account. Rename only changes the label.
 - **env**: each profile gets its own config folder; switching sets a user environment variable
   (`CODEX_HOME`, `CLAUDE_CONFIG_DIR`, …). Nothing is copied, but settings and history are
   per-profile too, and only newly started programs see the change.
@@ -94,7 +95,7 @@ sign in to the app, then shows what changed and writes a draft definition for yo
 | `state.json` | profiles, active profile per app, recorded identities, timestamps — no secrets |
 | `vault\<app>\<profile>.bin` | encrypted state, bound to the per-install `entropy` value |
 | `key` or `key-in-keyring` | Linux: the vault key, or a marker saying it is in the keyring |
-| `profiles\<app>\<profile>\` | moved folders (`mode = "move"`) and env-strategy config folders |
+| `profiles\<app>\<profile>\` | moved folders (`mode = "move"`) and folders for `env` and `user_data_dir` |
 | `journal.json` | in-progress switch, used to recover after a crash |
 | `audit.log` | one line per switch: time, app, from, to, who (cli / ui / agent) |
 | `lock` | one switch at a time across CLI, UI and agents |
